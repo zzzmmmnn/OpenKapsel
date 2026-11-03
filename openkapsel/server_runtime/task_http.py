@@ -100,8 +100,13 @@ class TaskHttpMixin:
         if {"auth", "internal", "unsandboxed"} & body.keys():
             raise ApiError(400, "invalid_request", "authorization is supplied only by the control layer")
         approved = self._optional_bool(body, "approved", False)
+        detached = self._optional_bool(body, "detached", False)
+        if detached and "timeout_seconds" in body:
+            raise ApiError(400, "invalid_request", "detached does not accept timeout_seconds")
         if self._start_client_shell(body):
             return
+        if detached:
+            raise ApiError(400, "invalid_request", "detached Shell requires a Mapping Client")
         cwd_value = body.get("cwd", "")
         timeout = body.get("timeout_seconds")
         if timeout is None:

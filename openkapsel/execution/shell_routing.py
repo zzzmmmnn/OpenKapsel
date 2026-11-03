@@ -33,7 +33,8 @@ def client_task_id(mid, tid):
 def client_summary(mid, result):
     return dict(result, task_id=client_task_id(mid, result["task_id"]),
                 mapping_id=mid, location="client", output_combined=True,
-                status="running" if result["running"] else "finished")
+                status=("unknown" if result.get("supervision_lost") else
+                        "running" if result["running"] else "finished"))
 
 
 class RemoteOutput:
@@ -77,6 +78,8 @@ class RemoteTask:
 
     @property
     def status(self):
+        if self.result.get("supervision_lost"):
+            return "unknown"
         return "running" if self.result["running"] else "finished"
 
     @property
@@ -155,6 +158,11 @@ class ShellRoutingMixin:
             if target == "client":
                 raise ApiError(400, "mapping_required", "client target requires cwd inside a mapping")
             return False
+        detached = body.get("detached", False)
+        if type(detached) is not bool:
+            raise ApiError(400, "invalid_request", "detached must be boolean")
+        if detached and "timeout_seconds" in body:
+            raise ApiError(400, "invalid_request", "detached does not accept timeout_seconds")
         if body.get("mount_mappings"):
             raise ApiError(400, "server_mapping_dependencies", "mount_mappings applies only to server execution")
         row = self._mapping_for_caller(row["id"])
@@ -165,6 +173,8 @@ class ShellRoutingMixin:
             raise ApiError(503, "mapping_unavailable", "mapping client is offline")
         if not execution.get("shell_command"):
             raise ApiError(409, "client_upgrade_required", "update and reconnect client for unified Shell execution")
+        if detached and execution.get("detached") is not True:
+            raise ApiError(409, "client_upgrade_required", "Mapping Client does not support detached Shell")
         full = self.server.mappings.full_approval_status(row["id"])["active"]
         # approved=true must not demand a grant when the same native Shell
         # is already available without approval. Treat it as ordinary Shell;
@@ -204,9 +214,16 @@ class ShellRoutingMixin:
             if not execution.get("unsandboxed"):
                 raise ApiError(409, "client_upgrade_required", "update and reconnect client for approved Shell execution")
             self._require_capability(body, row["id"], "shell.unsandboxed")
+        if detached and not (native_mapping_shell_ready(row, execution) or approved or full):
+            raise ApiError(403, "capability_approval_required",
+                           "detached Shell requires native unsandboxed execution or Shell approval")
         args = {"task_id": new_job_id(), "command": body["command"],
                 "cwd": candidate.relative_to(self.server.mappings.mount_path(row)).as_posix(),
                 "interactive": self._optional_bool(body, "interactive", False)}
+        if detached:
+            args["detached"] = True
+            if native_mapping_shell_ready(row, execution):
+                args["unsandboxed"] = True
         if body.get("timeout_seconds") is not None:
             args["timeout_seconds"] = body["timeout_seconds"]
         function_auth = (

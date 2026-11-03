@@ -1010,7 +1010,7 @@ ALL_TOOLS: tuple[dict[str, Any], ...] = (
     _tool(
         "shell_exec",
         "Run shell command",
-        "Start an asynchronous Shell job with &a1B2& reference ID. Omitted/null timeout defaults to 120s; client Shell with timeout <=120s runs in Client, >120s in shared Job Manager. Explicit finite positive timeouts have no maximum. target=auto routes mapped cwd to client, otherwise server; errors never fall back. Only Mapping Shell with timeout >120s survives Client restart via disk-backed Job Manager (16 global, 4 per Mapping key). Use family=task operations to inspect and control output.",
+        "Start an asynchronous Shell job with &a1B2& reference ID. Omitted/null timeout defaults to 120s; client Shell with timeout <=120s runs in Client, >120s in shared Job Manager. Explicit finite positive timeouts have no maximum. detached=true (Mapping only) requires native unsandboxed execution or a Shell grant, forbids timeout_seconds, and returns a real PID; stdout/stderr write directly to a private file across Manager shutdown. target=auto routes mapped cwd to client, otherwise server; errors never fall back. Only Mapping Shell with timeout >120s survives Client restart via disk-backed Job Manager (16 global, 4 per Mapping key). Use family=task operations to inspect and control output.",
         _object_schema(
             {
                 "approved": {"type": "boolean", "default": False, "description": "Use an existing temporary unsandboxed Shell grant when one is required; an already enabled native Mapping Shell needs none even if approved=true is supplied. Call shell.request_approval only to request additional privilege."},
@@ -1028,7 +1028,11 @@ ALL_TOOLS: tuple[dict[str, Any], ...] = (
                 "timeout_seconds": {
                     "type": ["number", "null"],
                     "minimum": 0.1,
-                    "default": 120,
+                    "description": "Ordinary Shell timeout (default 120s). Must be omitted when detached=true.",
+                },
+                "detached": {
+                    "type": "boolean", "default": False,
+                    "description": "Mapping-only, unsandboxed long-lived process with real PID and disk-backed output; timeout_seconds must be omitted.",
                 },
                 "interactive": {
                     "type": "boolean",

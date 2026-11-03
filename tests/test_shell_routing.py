@@ -77,6 +77,43 @@ class UnifiedShellHTTPTests(unittest.TestCase):
         self.assertEqual({remote["task_id"], local["task_id"], root["task_id"]}, {t["task_id"] for t in listing["tasks"]})
         self.assertEqual(1, self.api("/task/list?target=client")[1]["total"])
 
+    def test_detached_mapping_shell_pid_disk_output_and_validation(self):
+        base = {"command": "printf 'OUT'; printf 'ERR' >&2",
+                "cwd": "laptop", "target": "client", "detached": True}
+        for change in ({"timeout_seconds": 120},
+                       {"timeout_seconds": None},
+                       {"detached": "true"}):
+            with self.subTest(change=change):
+                code, response = self.api("/shell/exec", dict(base, **change))
+                self.assertEqual(400, code, response)
+        code, response = self.api("/shell/exec", dict(base, target="server"))
+        self.assertEqual(400, code, response)
+        self.session.capabilities["execution"].pop("detached")
+        code, response = self.api("/shell/exec", base)
+        self.assertEqual(409, code, response)
+        self.session.capabilities["execution"] = self.tasks.capabilities()
+        code, response = self.api("/shell/exec", base)
+        self.assertEqual(202, code, response)
+        self.assertTrue(response["detached"])
+        self.assertGreater(response["pid"], 0)
+        self.assertFalse(response["supervision_lost"])
+        finished = self.finished(response["task_id"])
+        self.assertEqual(0, finished["exit_code"])
+        self.assertEqual("OUTERR", finished["stdout"])
+        self.assertEqual(response["pid"], finished["pid"])
+        self.assertTrue(finished["detached"])
+        self.assertTrue(finished["output_combined"])
+
+    def test_detached_requires_unsandboxed_execution_policy(self):
+        self.legacy_tasks.approval_only = True
+        self.session.capabilities["execution"] = self.tasks.capabilities()
+        code, data = self.api("/shell/exec", {
+            "command": "echo blocked", "cwd": "laptop",
+            "target": "client", "detached": True,
+        })
+        self.assertEqual(403, code, data)
+        self.assertEqual("capability_approval_required", data["error"]["code"])
+
     def test_no_fallback_and_workspace_authorization(self):
         body = {"command": "touch forbidden", "cwd": "laptop"}
         self.session.closed = True
@@ -226,6 +263,10 @@ class UnifiedShellHTTPTests(unittest.TestCase):
         self.assertNotIn("endpoints", structured)
         run_schema = structured["capabilities"]["mcp"]["operation_families"]["shell"]["operation_specs"]["exec"]["input_schema"]
         self.assertEqual(["auto", "server", "client"], run_schema["properties"]["target"]["enum"])
+        self.assertEqual("boolean", run_schema["properties"]["detached"]["type"])
+        self.assertNotIn("default", run_schema["properties"]["timeout_seconds"])
+        self.assertEqual("boolean", run_schema["properties"]["detached"]["type"])
+        self.assertNotIn("default", run_schema["properties"]["timeout_seconds"])
         status, response = self.rpc(credentials["access_token"], "tools/call", {
             "name": "capability_call", "arguments": {
                 "family": "shell", "operation": "exec",

@@ -45,6 +45,9 @@ class SharedClientTasks:
             uncollected_results="client_memory_or_disk_spool",
             manager_max_seconds=None,
             default_seconds=120,
+            detached=True,
+            detached_timeout_policy="forbidden",
+            detached_output="direct_disk",
         )
         if self.job_sandbox is not None and not self.legacy.approval_only:
             result.update(
@@ -87,18 +90,29 @@ class SharedClientTasks:
                 raise OSError(errno.EINVAL, "unsandboxed must be a boolean")
             if not self.legacy.enabled and not unsandboxed:
                 raise OSError(errno.EACCES, "client execution is disabled")
-            timeout = args.get("timeout_seconds")
-            if timeout is None:
-                timeout = 120
-            if (type(timeout) not in (int, float) or
-                    not 0.1 <= timeout < float("inf")):
-                raise OSError(errno.EINVAL, "invalid Shell timeout")
-            invocation = dict(args, timeout_seconds=timeout)
+            detached = args.get("detached", False)
+            if type(detached) is not bool:
+                raise OSError(errno.EINVAL, "detached must be boolean")
+            if detached:
+                if "timeout_seconds" in args:
+                    raise OSError(errno.EINVAL, "detached does not accept timeout_seconds")
+                if not unsandboxed:
+                    raise OSError(errno.EACCES, "detached requires unsandboxed Shell")
+                invocation = dict(args)
+                timeout = None
+            else:
+                timeout = args.get("timeout_seconds")
+                if timeout is None:
+                    timeout = 120
+                if (type(timeout) not in (int, float) or
+                        not 0.1 <= timeout < float("inf")):
+                    raise OSError(errno.EINVAL, "invalid Shell timeout")
+                invocation = dict(args, timeout_seconds=timeout)
             if self.legacy.approval_only and not unsandboxed:
                 # An unapproved Windows command may only run the Client's
                 # literal file-command interpreter, never the shared Manager.
                 return self.legacy.dispatch(op, invocation)
-            if timeout <= 120 and (self.job_sandbox is None or unsandboxed):
+            if not detached and timeout <= 120 and (self.job_sandbox is None or unsandboxed):
                 # Legacy short Shell remains Client-owned. When native Job
                 # sandboxing is configured, *every* Shell must use the Manager
                 # or short jobs would bypass the requested restrictions.
@@ -149,10 +163,17 @@ class SharedClientTasks:
         else:
             descriptor = self.files.paths.open(cwd, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             os.close(descriptor)
-        timeout = args.get("timeout_seconds", 120)
-        if timeout is None:
+        detached = args.get("detached", False)
+        if type(detached) is not bool:
+            raise OSError(errno.EINVAL, "detached must be boolean")
+        if detached and (not unsandboxed or native_sandbox is not None or sandboxed):
+            raise OSError(errno.EACCES, "detached requires unsandboxed Shell")
+        if detached and "timeout_seconds" in args:
+            raise OSError(errno.EINVAL, "detached does not accept timeout_seconds")
+        timeout = None if detached else args.get("timeout_seconds", 120)
+        if not detached and timeout is None:
             timeout = 120
-        if (type(timeout) not in (int, float) or
+        if not detached and (type(timeout) not in (int, float) or
                 not 0.1 <= timeout < float("inf")):
             raise OSError(errno.EINVAL, "invalid task timeout")
         # Unsandboxed long jobs are explicitly approved host commands; don't
@@ -200,9 +221,13 @@ class SharedClientTasks:
             argv = f'"{executable}" /d /s /c "{command}"'
         prepared = {
             "task_id": args["task_id"], "argv": argv, "cwd": str(cwd),
-            "interactive": interactive, "timeout_seconds": float(timeout),
+            "interactive": interactive,
             "env": env, "executable": executable, "container": container,
         }
+        if detached:
+            prepared["detached"] = True
+        else:
+            prepared["timeout_seconds"] = float(timeout)
         if native_sandbox is not None:
             prepared["sandbox"] = json.dumps(
                 native_sandbox, separators=(",", ":"), ensure_ascii=False,

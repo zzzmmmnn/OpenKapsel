@@ -101,6 +101,112 @@ class SharedManagerTests(unittest.TestCase):
         proc.wait()
         self.fail("short-idle manager failed to start")
 
+    def test_detached_forbids_timeout_and_sandbox(self):
+        import errno
+        from openkapsel.job_manager import request
+        options = {
+            "task_id": "&Dt01&", "argv": [sys.executable, "-c", "print(1)"],
+            "cwd": str(self.root), "env": {}, "detached": True,
+            "interactive": False,
+        }
+        for changes in (
+            {"timeout_seconds": 2},
+            {"timeout_seconds": None},
+            {"sandbox": '{"type":"seatbelt"}'},
+            {"sandbox": '{"type":"bubblewrap"}'},
+            {"container": "bad"},
+            {"detached": "true"},
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaises(OSError):
+                    request(self.home, self.MAPPING_A, "task_start",
+                            dict(options, **changes))
+        result = request(self.home, self.MAPPING_A, "task_start", options)
+        self.assertTrue(result["detached"])
+        self.assertGreater(result["pid"], 0)
+        if os.name != "nt":
+            import stat
+            path = self.home / "output" / (self.MAPPING_A + ".&Dt01&.bin")
+            self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+        self.assertFalse(result["supervision_lost"])
+        self.assertEqual(0, self._wait(self.MAPPING_A, "&Dt01&")["exit_code"])
+
+    def test_detached_interactive_stdin_while_manager_running(self):
+        tid = "&DtIn&"
+        started = request(self.home, self.MAPPING_A, "task_start", {
+            "task_id": tid, "argv": [sys.executable, "-u", "-c",
+                "import sys; print('READY', flush=True); "
+                "print('ECHO:'+sys.stdin.readline().strip(), flush=True)"],
+            "cwd": str(self.root), "env": {}, "detached": True,
+            "interactive": True,
+        })
+        self.assertTrue(started["stdin_open"])
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            data = base64.b64decode(self._get(self.MAPPING_A, tid)["output"])
+            if b"READY" in data:
+                break
+            time.sleep(.03)
+        else:
+            self.fail("detached output not visible through task_get")
+        response = request(self.home, self.MAPPING_A, "task_stdin", {
+            "task_id": tid, "data": base64.b64encode(b"hello\n").decode(),
+            "eof": True,
+        })
+        self.assertEqual(6, response["accepted"])
+        ended = self._wait(self.MAPPING_A, tid)
+        self.assertEqual(0, ended["exit_code"])
+        self.assertIn(b"ECHO:hello", base64.b64decode(ended["output"]))
+
+    @unittest.skipIf(os.name == "nt", "POSIX process group and reboot test")
+    def test_detached_process_and_output_survive_manager_shutdown_and_restart(self):
+        import signal
+        from openkapsel.job_manager import endpoint
+        tid = "&D5ur&"
+        marker = self.root / "child_survived.txt"
+        program = (
+            "import pathlib, time, sys; "
+            "print('BEFORE',flush=True); "
+            "time.sleep(0.8); "
+            f"pathlib.Path({str(marker)!r}).write_text('survived'); "
+            "print('AFTER',flush=True); time.sleep(20)"
+        )
+        pid = None
+        try:
+            started = request(self.home, self.MAPPING_A, "task_start", {
+                "task_id": tid,
+                "argv": [sys.executable, "-u", "-c", program],
+                "cwd": str(self.root), "env": {}, "interactive": False,
+                "detached": True,
+            })
+            pid = started["pid"]
+            self.assertTrue(started["detached"])
+            self.assertIsNone(started["exit_code"])
+            self.assertEqual([], shutdown(self.home, force=True)["jobs"])
+            deadline = time.monotonic() + 6
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.03)
+            self.assertEqual("survived", marker.read_text())
+            os.kill(pid, 0)  # Manager no longer owns process.
+            new_pid = ensure_running(self.home)["pid"]
+            self.assertNotEqual(pid, new_pid)
+            observed = self._get(self.MAPPING_A, tid)
+            self.assertEqual(pid, observed["pid"])
+            self.assertTrue(observed["detached"])
+            self.assertTrue(observed["supervision_lost"])
+            self.assertIsNone(observed["running"])
+            self.assertFalse(observed["stdin_open"])
+            self.assertIn(b"BEFORE", base64.b64decode(observed["output"]))
+            self.assertIn(b"AFTER", base64.b64decode(observed["output"]))
+            with self.assertRaises(OSError):
+                request(self.home, self.MAPPING_A, "task_kill", {"task_id": tid})
+        finally:
+            if pid:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
     def test_background_windows_creationflags_never_allocate_console(self):
         from openkapsel import job_manager as jm
 

@@ -285,16 +285,27 @@ class Manager:
             collected_at REAL, deadline REAL,
             container TEXT, input_base INTEGER NOT NULL DEFAULT 0,
             input_end INTEGER NOT NULL DEFAULT 0,
-            request_digest TEXT)""")
+            request_digest TEXT, detached INTEGER NOT NULL DEFAULT 0,
+            supervision_lost INTEGER NOT NULL DEFAULT 0)""")
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        if "detached" not in columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN detached INTEGER NOT NULL DEFAULT 0")
+        if "supervision_lost" not in columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN supervision_lost INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS jobs_owner_start ON jobs(mapping_id, started_at DESC)")
         with self.db:
             # Remove obsolete per-Mapping credential records during upgrades.
             self.db.execute("DROP TABLE IF EXISTS owners")
             # A manager restart cannot reattach anonymous pipes.
             self.db.execute("""UPDATE jobs SET finished_at=?, interrupted=1,
-                exit_code=1 WHERE finished_at IS NULL""", (time.time(),))
+                exit_code=1 WHERE finished_at IS NULL AND detached=0""", (time.time(),))
+            # A detached process may still be alive, but its anonymous stdin
+            # and OS wait handle cannot be reacquired safely after restart.
+            self.db.execute("""UPDATE jobs SET supervision_lost=1, stdin_closed=1
+                WHERE detached=1 AND finished_at IS NULL""")
         self.lock = threading.RLock()
         self.processes = {}
+        self.detached = set()
         self.writers = {}
         self.collectors = {}
         self.sandboxes = {}
@@ -357,26 +368,39 @@ class Manager:
         row = self.db.execute(
             "SELECT id, mapping_id, kind, started_at, finished_at, pid, exit_code,"
             " interrupted, force_killed, timed_out, interactive, stdin_closed,"
-            " output_base, output_end, truncated, collected_at, deadline, container"
+            " output_base, output_end, truncated, collected_at, deadline, container,"
+            " detached, supervision_lost"
             " FROM jobs WHERE id=? AND mapping_id=? AND kind='shell'", (key, mid)
         ).fetchone()
         if row is None:
             raise FileNotFoundError("job not found")
-        return dict(zip(("id", "mapping_id", "kind", "started_at", "finished_at",
-                         "pid", "exit_code", "interrupted", "force_killed",
-                         "timed_out", "interactive", "stdin_closed", "output_base",
-                         "output_end", "truncated", "collected_at", "deadline",
-                         "container"), row))
+        result = dict(zip(("id", "mapping_id", "kind", "started_at", "finished_at",
+                           "pid", "exit_code", "interrupted", "force_killed",
+                           "timed_out", "interactive", "stdin_closed", "output_base",
+                           "output_end", "truncated", "collected_at", "deadline",
+                           "container", "detached", "supervision_lost"), row))
+        if result["detached"]:
+            try:
+                end = (self.home / "output" / (key + ".bin")).stat().st_size
+            except FileNotFoundError:
+                end = 0
+            result["output_end"] = end
+            result["output_base"] = max(0, end - MAX_OUTPUT)
+            result["truncated"] = int(end > MAX_OUTPUT)
+        return result
 
     def _summary(self, job):
         result = {
             "task_id": job["id"].rsplit(".", 1)[-1], "kind": job["kind"], "location": "client",
+            "pid": job["pid"], "detached": bool(job["detached"]),
+            "supervision_lost": bool(job["supervision_lost"]),
             "started_at": job["started_at"], "finished_at": job["finished_at"],
             "exit_code": job["exit_code"], "interactive": bool(job["interactive"]),
             "stdin_open": not job["stdin_closed"] and job["finished_at"] is None,
             "interrupted": bool(job["interrupted"]), "force_killed": bool(job["force_killed"]),
             "timed_out": bool(job["timed_out"]),
-            "running": job["finished_at"] is None,
+            "running": (None if job["supervision_lost"] and job["finished_at"] is None
+                        else job["finished_at"] is None),
             "output_truncated": bool(job["truncated"]),
         }
         return result
@@ -470,6 +494,23 @@ class Manager:
             if sandbox is not None:
                 sandbox.cleanup()
 
+    def _collect_detached(self, tid, process):
+        try:
+            exit_code = process.wait()
+            with self.lock:
+                if not self.stopping.is_set():
+                    self.db.execute(
+                        "UPDATE jobs SET exit_code=?, finished_at=?, stdin_closed=1 WHERE id=?",
+                        (exit_code, time.time(), tid))
+                    self.db.commit()
+        finally:
+            with self.lock:
+                self.processes.pop(tid, None)
+                self.detached.discard(tid)
+                self.writers.pop(tid, None)
+                self.collectors.pop(tid, None)
+                self.last_access = time.monotonic()
+
     def _input_worker(self, tid, process, inputs):
         try:
             while True:
@@ -532,9 +573,14 @@ class Manager:
             if previous[0] != mid or previous[1] != request_digest:
                 raise FileExistsError("job ID already belongs to a different request")
             return self._summary(self._row(mid, public_id))
-        if self.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='shell' AND finished_at IS NULL").fetchone()[0] >= MAX_RUNNING:
+        # Reject forged Podman names before querying job quotas or spawning.
+        # Keep this independent of the database migration for old callers.
+        name = args.get("container")
+        if name is not None and not is_mapping_job_container(name, mid, public_id):
+            raise ValueError("invalid or non-owned Podman container name")
+        if self.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='shell' AND finished_at IS NULL AND detached=0").fetchone()[0] >= MAX_RUNNING:
             raise BlockingIOError("Job Manager is at its global limit of 16")
-        if self.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='shell' AND finished_at IS NULL AND mapping_id=?",
+        if self.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='shell' AND finished_at IS NULL AND detached=0 AND mapping_id=?",
                            (mid,)).fetchone()[0] >= MAX_PER_MAPPING:
             raise BlockingIOError("mapping has reached its limit of 4 jobs")
         if args.get("kind", "shell") != "shell" or "rpc_payload" in args:
@@ -551,9 +597,20 @@ class Manager:
         )
         if not valid_argv or not isinstance(cwd, str) or not Path(cwd).is_dir():
             raise ValueError("invalid job process arguments")
-        timeout = args.get("timeout_seconds", DEFAULT_TIMEOUT)
-        if type(timeout) not in (float, int) or not 0.1 <= timeout < float("inf"):
+        detached = args.get("detached", False)
+        if type(detached) is not bool:
+            raise ValueError("detached must be boolean")
+        if detached and "timeout_seconds" in args:
+            raise ValueError("detached jobs must not specify timeout_seconds")
+        timeout = None if detached else args.get("timeout_seconds", DEFAULT_TIMEOUT)
+        if not detached and (type(timeout) not in (float, int) or not 0.1 <= timeout < float("inf")):
             raise ValueError("invalid job timeout")
+        if detached:
+            active = [tid for tid, proc in self.processes.items()
+                      if proc.poll() is None and tid in self.detached]
+            if len(active) >= MAX_RUNNING or sum(
+                    tid.startswith(mid + ".") for tid in active) >= MAX_PER_MAPPING:
+                raise BlockingIOError("detached process limit reached")
         interactive = args.get("interactive", False)
         if type(interactive) is not bool:
             raise ValueError("invalid interactive flag")
@@ -577,6 +634,8 @@ class Manager:
                 raise ValueError("unsupported sandbox environment")
         else:
             specification = {"type": "current_user"}
+        if detached and specification["type"] != "current_user":
+            raise ValueError("detached jobs require unsandboxed current_user execution")
         environment = args.get("env")
         if environment is not None and (
             not isinstance(environment, dict)
@@ -586,9 +645,8 @@ class Manager:
         executable = args.get("executable")
         if executable is not None and not isinstance(executable, str):
             raise ValueError("invalid executable")
-        name = args.get("container")
-        if name is not None and not is_mapping_job_container(name, mid, public_id):
-            raise ValueError("invalid or non-owned Podman container name")
+        if detached and name is not None:
+            raise ValueError("detached jobs cannot launch a container")
         prepared = None
         if specification["type"] != "current_user":
             if not isinstance(argv, list):
@@ -599,12 +657,21 @@ class Manager:
             prepared = prepare_job(specification, argv, cwd, environment or {}, self.home)
             argv = prepared.argv
             environment = prepared.environment
-        # Only the manager owns subprocess handles, even if the client exits.
+        # The detached child owns a real OS file descriptor, not a Manager
+        # pipe. A Manager exit must never deliver SIGPIPE or stop the output.
+        output_file = None
+        output_path = self.home / "output" / (tid + ".bin")
+        if detached:
+            output_path.parent.mkdir(mode=0o700, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            output_file = os.fdopen(os.open(output_path, flags, 0o600), "wb", buffering=0)
         try:
             process = self._spawn(
                 argv, cwd=cwd, env=environment, executable=executable, shell=False,
                 stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdout=output_file if detached else subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 start_new_session=os.name != "nt",
                 creationflags=_windows_creationflags(process_group=True),
                 close_fds=True,
@@ -613,23 +680,33 @@ class Manager:
         except BaseException:
             if prepared is not None:
                 prepared.cleanup()
+            if output_file is not None:
+                output_file.close()
+                output_path.unlink(missing_ok=True)
             raise
+        finally:
+            if output_file is not None and not output_file.closed:
+                output_file.close()
         if prepared is not None:
             prepared.launched()
         started = time.time()
         self.db.execute(
             "INSERT INTO jobs(id,mapping_id,kind,started_at,pid,interactive,stdin_closed,"
-            "deadline,container,request_digest)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "deadline,container,request_digest,detached)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (tid, mid, "shell", started, process.pid, int(interactive),
-             int(not interactive), started+timeout, name, request_digest)
+             int(not interactive), None if detached else started+timeout,
+             name, request_digest, int(detached))
         )
         self.db.commit()
         (self.home / "output").mkdir(mode=0o700, exist_ok=True)
-        (self.home / "output" / (tid + ".bin")).touch(exist_ok=True)
+        if not detached:
+            output_path.touch(exist_ok=True)
         (self.home / "input").mkdir(mode=0o700, exist_ok=True)
         (self.home / "input" / (tid + ".bin")).touch(exist_ok=True)
         self.processes[tid] = process
+        if detached:
+            self.detached.add(tid)
         if prepared is not None:
             self.sandboxes[tid] = prepared
         if interactive:
@@ -637,7 +714,9 @@ class Manager:
             self.writers[tid] = inputs
             threading.Thread(target=self._input_worker,
                              args=(tid, process, inputs), daemon=True).start()
-        collector = threading.Thread(target=self._collect, args=(tid, process, timeout), daemon=True)
+        collector = (threading.Thread(target=self._collect_detached, args=(tid, process), daemon=True)
+                     if detached else
+                     threading.Thread(target=self._collect, args=(tid, process, timeout), daemon=True))
         self.collectors[tid] = collector
         collector.start()
         return self._summary(self._row(mid, public_id))
@@ -691,11 +770,11 @@ class Manager:
         base, end = job["output_base"], job["output_end"]
         actual = max(base, min(offset, end))
         with (self.home / "output" / (tid + ".bin")).open("rb") as handle:
-            handle.seek(actual - base)
+            handle.seek(actual if job["detached"] else actual - base)
             data = handle.read(65536)
         # A request at an advanced offset confirms that preceding output was
         # successfully received. Reclaim the consumed prefix on disk.
-        if offset > base and (actual == end or actual - base >= 1024 * 1024):
+        if not job["detached"] and offset > base and (actual == end or actual - base >= 1024 * 1024):
             # Avoid O(N^2) rewrites when output is consumed in 64-KiB pages:
             # trim on EOF or each accumulated MiB of acknowledged output.
             with (self.home / "output" / (tid + ".bin")).open("rb") as handle:
@@ -711,7 +790,7 @@ class Manager:
             self.db.commit()
         return {"output": base64.b64encode(data).decode(),
                 "output_size": end, "next_offset": actual + len(data),
-                "output_base": actual if offset > base and
+                "output_base": actual if not job["detached"] and offset > base and
                 (actual == end or actual - base >= 1024 * 1024) else base,
                 "gap": offset < base}
 
@@ -731,7 +810,7 @@ class Manager:
             with self.lock:
                 pending = self.db.execute(
                     "SELECT mapping_id,id FROM jobs WHERE kind='shell' "
-                    "AND finished_at IS NULL ORDER BY started_at,id"
+                    "AND finished_at IS NULL AND detached=0 ORDER BY started_at,id"
                 ).fetchall()
                 jobs = [dict(self._summary(self._row(mid, key.rsplit(".", 1)[-1])),
                              mapping_id=mid) for mid, key in pending]
@@ -740,6 +819,9 @@ class Manager:
                 if jobs and not force:
                     return {"stopping": False, "jobs": jobs}
                 self.stopping.set()
+                self.db.execute("""UPDATE jobs SET supervision_lost=1, stdin_closed=1
+                    WHERE detached=1 AND finished_at IS NULL""")
+                self.db.commit()
                 if force:
                     for _mid, key in pending:
                         self._signal(key, force=True)
@@ -766,6 +848,8 @@ class Manager:
             if op == "task_get":
                 return dict(self._summary(job), **self._read(job, args.get("offset", 0)))
             if op in {"task_interrupt", "task_kill"}:
+                if job["supervision_lost"]:
+                    raise OSError("detached process is no longer managed; PID control is unsafe")
                 self._signal(job["id"], force=op == "task_kill")
                 return self._summary(self._row(mid, args["task_id"]))
             if op == "task_stdin":
@@ -830,7 +914,7 @@ class Manager:
             if self.stopping.is_set() or time.monotonic() - self.last_access < IDLE_SECONDS:
                 return False
             if self.db.execute(
-                "SELECT 1 FROM jobs WHERE finished_at IS NULL LIMIT 1"
+                "SELECT 1 FROM jobs WHERE finished_at IS NULL AND detached=0 LIMIT 1"
             ).fetchone():
                 return False
             self.stopping.set()
@@ -885,8 +969,12 @@ class Manager:
             watcher.join(timeout=1)
             with self.lock:
                 for tid in list(self.processes):
-                    self._signal(tid, force=True)
-                collectors = list(self.collectors.values())
+                    if tid not in self.detached:
+                        self._signal(tid, force=True)
+                collectors = [worker for tid, worker in self.collectors.items()
+                              if tid not in self.detached]
+            # Detached children are not waited, killed, or reaped by shutdown.
+            # Their output file descriptors are independent of our process.
             # Wait for the actual output collectors to reap killed subprocesses
             # and persist exit state before closing their shared SQLite DB.
             for collector in collectors:
