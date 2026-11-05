@@ -20,6 +20,8 @@ client = [
   "watchfiles>=1,<2; sys_platform == 'linux' or sys_platform == 'win32'",
   "pysqlite3-binary>=0.5.4,<0.6; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+# Optional local Agent Skill frontmatter support on minimal Clients.
+local-skills = ["PyYAML>=6,<7"]
 # Server install: pip install .[server]
 server = [
   "beautifulsoup4>=4.12,<5",

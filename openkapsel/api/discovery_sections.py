@@ -165,6 +165,7 @@ SECTION_WORKFLOWS = {
     "rpc": [
         "Load this section only when using client mappings or generic RPC families such as archive or git.",
         "Mapping inventory and RPC timeout policy are shared by file and Shell workflows and are defined here once.",
+        "Local Skills: configure local_extensions with enabled=true and explicit directories on the Server/Client host. The local_skill RPC family supports list/read/resource only, never executes scripts, and requires explicit mapping_id to select a Client.",
         "Function-owned Approval: POST /function/approval/request with function, explicit target, args, writer_nonce and in_progress plan_id. The Server optionally invokes the Client's internal approval.prepare callback, displays a one-use browser URL, and after human confirmation invokes approval.grant with old opaque auth, the saved request and approved seconds. The Client returns {'grants':[{'expires_at':<numeric Unix epoch seconds>, ...}, ...], ...}; the Server keeps Client fields and timestamps unchanged, calculates private monotonic deadlines with an additional 60-second cleanup grace, and removes items only after that deadline; the Client independently rejects grants when its own clock reaches expires_at. The Server injects remaining Client auth only into internal execute calls. Legacy grant responses without this envelope are rejected. A function may have execute alone or execute plus approval.grant; approval.prepare is optional. Private methods never appear as AI tools or public RPC operations.",
     ],
     "network": [

@@ -184,6 +184,7 @@ For an OAuth-capable remote MCP client, open **Administration → OAuth connecti
 - [Scheduled Shell tasks](docs/schedules.md): timing rules, permissions, dispatch behavior, Context, and run history.
 - [Context and Memory](docs/context-and-memory.md): Plans, operations, Notes, long-lived Memory, revisions, and queries.
 - [Client mappings and execution](docs/client-mappings.md): outbound mapping setup, client security, unified execution, RPC families, reconnects, and source reloads.
+- [Local Agent Skills](docs/local-skills.md): opt-in Skill indexing and bounded, read-only RPC lookup on Server and Mapping Clients.
 - [Job Manager sandbox](docs/job-manager-sandbox.md): Client Job Manager sandbox IPC contract, path rules, and IPC security.
 - [Client-configured external File access](docs/client-configured-file-paths.md): `job_sandbox.paths` scopes outside the Mapping export for File API and Windows file commands.
 - [RPC-first mapping architecture](docs/mapping-rpc-first.md): native-mount leasing, migration behavior, boundaries, and validation.

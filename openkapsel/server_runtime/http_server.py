@@ -127,7 +127,7 @@ class WorkspaceHTTPServer(ThreadingHTTPServer):
             mappings=self.mappings,
         )
         self.tasks = TaskRegistry(config, self.cgroups)
-        self.rpc_registry = load_server_rpc_registry()
+        self.rpc_registry = load_server_rpc_registry({"local_extensions": config.local_extensions})
         self.rpc_capabilities = self.rpc_registry.capability_map({})
         self.local_client = LocalClient(
             self.rpc_registry, self.rpc_capabilities,

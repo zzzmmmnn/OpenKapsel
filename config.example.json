@@ -3,6 +3,12 @@
   "mapping_fuse_enabled": true,
   "max_active_mapping_mounts": 16,
   "mapping_mount_idle_seconds": 30,
+  "local_extensions": {
+    "enabled": false,
+    "scan_on_start": true,
+    "directories": [],
+    "skills": {"load": "metadata_only"}
+  },
   "workspace_name": "OpenKapsel",
   "workspace_root": "/absolute/path/to/workspace",
   "listen_host": "127.0.0.1",

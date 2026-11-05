@@ -72,6 +72,44 @@ class DataRpcHTTPTests(unittest.TestCase):
         self.assertEqual(403, status, denied)
         self.assertFalse((self.export / "new.json").exists())
 
+    def test_local_skill_rpc_http_metadata_is_bound_to_mapping(self):
+        from openkapsel.rpc_plugins.registry import load_client_rpc_registry
+        from pathlib import Path
+        skill_root = Path(self.temp.name) / "local-skills"
+        folder = skill_root / "mapping-guide"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            "---\nname: mapping-guide\ndescription: Mapping-only guide\n---\nPrivate guidance\n",
+            encoding="utf-8",
+        )
+        config = {"local_extensions": {"enabled": True, "directories": [str(skill_root)]}}
+        registry = load_client_rpc_registry(config)
+        self.files.rpc_registry = registry
+        self.files.rpc_capabilities = registry.capability_map(config)
+        self.session.capabilities["rpc"] = self.files.rpc_capabilities
+        self.record = self.server.tokens.update(self.record.token, can_write=False, shell_mode="none")
+        self.server.mappings.store.update(self.row["id"], writable=False, allow_exec=False)
+        self.files.writable = False
+
+        status, _, raw = self.request("GET", self.base + "/mapping", headers=self.control())
+        self.assertEqual(200, status, raw)
+        info = json.loads(raw)["mappings"][0]["capabilities"]["rpc"]["local_skill"]
+        self.assertTrue(info["read_only"])
+        self.assertEqual(["list", "read", "resource"], info["operations"])
+        status, listing = self.rpc_call("local_skill", "list", {})
+        self.assertEqual(200, status, listing)
+        self.assertEqual("mapping-guide", listing["result"]["items"][0]["name"])
+        status, read = self.rpc_call("local_skill", "read", {"name": "mapping-guide"})
+        self.assertEqual(200, status, read)
+        self.assertIn("Private guidance", read["result"]["content"])
+        status, _, raw = self.request("GET", self.base + "/discovery/full", headers=self.control())
+        self.assertEqual(200, status, raw)
+        families = json.loads(raw)["capabilities"]["mappings"]["rpc"]["families"]
+        self.assertEqual(["list", "read", "resource"], families["local_skill"]["sync_reads"])
+        status, denied = self.rpc_call("local_skill", "read", {"name": "not-present"})
+        self.assertNotEqual(200, status, denied)
+        self.assertNotIn("Private guidance", json.dumps(denied))
+
     def test_structured_task_requires_context_and_writable_mapping(self):
         status, denied = self.rpc_call("structured", "write", {"path": "new.json", "content": '{}'})
         self.assertEqual(400, status, denied)

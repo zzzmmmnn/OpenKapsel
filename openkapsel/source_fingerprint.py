@@ -15,6 +15,9 @@ _HANDSHAKE_VERSION_RE = re.compile(rb'^MAPPING_HANDSHAKE_VERSION\s*=\s*([0-9]+)\
 SHARED_FILES = (
     "openkapsel/__init__.py",
     "openkapsel/source_fingerprint.py",
+    "openkapsel/extensions/__init__.py",
+    "openkapsel/extensions/local_skills.py",
+    "openkapsel/rpc_plugins/local_skill.py",
     "openkapsel/files/file_support.py",
     "openkapsel/files/mutation.py",
     "openkapsel/files/filename_index.py",

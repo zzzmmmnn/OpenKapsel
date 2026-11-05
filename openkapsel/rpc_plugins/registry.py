@@ -303,7 +303,7 @@ class ClientRpcRegistry:
         return registered.plugin.dispatch_task(files, operation, args, task)
 
 
-def load_server_rpc_registry() -> ClientRpcRegistry:
+def load_server_rpc_registry(config: dict[str, Any] | None = None) -> ClientRpcRegistry:
     """Load RPC families that are safe to execute against a server workspace."""
     registry = ClientRpcRegistry()
     from .git import plugin as git_plugin
@@ -313,6 +313,9 @@ def load_server_rpc_registry() -> ClientRpcRegistry:
     registry.register(git_plugin, source="openkapsel.rpc_plugins.git:plugin")
     registry.register(archive_plugin, source="openkapsel.rpc_plugins.archive:plugin")
     registry.register(file_search_plugin, source="openkapsel.rpc_plugins.file_search:plugin")
+    from .local_skill import LocalSkillRpcPlugin
+    registry.register(LocalSkillRpcPlugin(config or {}, origin="server"),
+                      source="openkapsel.rpc_plugins.local_skill:LocalSkillRpcPlugin")
     return registry
 
 
@@ -325,6 +328,9 @@ def load_client_rpc_registry(config: dict[str, Any]) -> ClientRpcRegistry:
     registry.register(git_plugin, source="openkapsel.rpc_plugins.git:plugin")
     registry.register(archive_plugin, source="openkapsel.rpc_plugins.archive:plugin")
     registry.register(file_search_plugin, source="openkapsel.rpc_plugins.file_search:plugin")
+    from .local_skill import LocalSkillRpcPlugin
+    registry.register(LocalSkillRpcPlugin(config, origin="client"),
+                      source="openkapsel.rpc_plugins.local_skill:LocalSkillRpcPlugin")
     from .structured import plugin as structured_plugin
     from .tabular import plugin as tabular_plugin
     from .ssh import SshRpcPlugin

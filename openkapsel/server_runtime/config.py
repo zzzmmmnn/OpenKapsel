@@ -76,12 +76,15 @@ class ServerConfig:
     api_max_body_bytes: int = 16 * 1024 * 1024
     workspace_image_socket: Path | None = None
     schedule_misfire_grace_seconds: int = 300
+    local_extensions: dict[str, Any] | None = None
     mappings_enabled: bool = False
     mapping_fuse_enabled: bool = True
     max_active_mapping_mounts: int = 16
     mapping_mount_idle_seconds: float = 30.0
 
     def __post_init__(self) -> None:
+        from openkapsel.extensions.local_skills import parse_settings
+        parse_settings({"local_extensions": self.local_extensions})
         if not isinstance(self.mappings_enabled, bool):
             raise ValueError("mappings_enabled must be boolean")
         if not isinstance(self.mapping_fuse_enabled, bool):
@@ -411,6 +414,7 @@ def load_config(args: argparse.Namespace) -> tuple[str, int, ServerConfig]:
         raise ValueError("config field max_finished_tasks_per_token must be between 1 and 4")
     name = args.name if args.name is not None else payload.get("workspace_name", "OpenKapsel")
     config = ServerConfig(
+        local_extensions=payload.get("local_extensions"),
         mappings_enabled=payload.get("mappings_enabled", False),
         mapping_fuse_enabled=payload.get("mapping_fuse_enabled", True),
         max_active_mapping_mounts=payload.get("max_active_mapping_mounts", 16),

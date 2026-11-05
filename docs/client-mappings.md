@@ -188,6 +188,11 @@ rejected: delete it from older client configurations before starting the updated
 client. Read/write restrictions remain controlled by the caller token, mapping
 permissions, and client `writable` setting.
 
+Local Skill discovery is available through the fixed `local_skill` RPC family
+when explicitly enabled with `local_extensions`. See
+[Local Skills](local-skills.md) for scanning and configuration. Skills never
+execute automatically, and discovery is independent of existing `rpc_plugins`.
+
 Built-in `git`, `archive`, `file_search`, `structured`, and `tabular`
 families are enabled by default. `ssh` is opt-in and requires
 `rpc.ssh: true`. Git is omitted when the local Git executable is missing;
