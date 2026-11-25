@@ -4,6 +4,7 @@ import base64
 import http.client
 import json
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -165,12 +166,31 @@ class OAuthStoreTests(unittest.TestCase):
             self.assertEqual("Active", self.connection_status()["status"])
             self.store.authenticate(self.cid, renewed["access_token"])
 
+    def _restore_legacy_connection_schema(self):
+        # SQLite before 3.35 does not support DROP COLUMN. Rebuild only the
+        # connections table in this temporary fixture, preserving child rows.
+        columns = "id, app_id, workspace, comment, created_at, client_id, authenticated_at, last_authorized_at, last_used_at"
+        db = sqlite3.connect(self.path)
+        try:
+            db.execute("PRAGMA foreign_keys=OFF")
+            with db:
+                db.execute("""CREATE TABLE legacy_connections (
+                    id TEXT PRIMARY KEY, app_id TEXT NOT NULL, workspace TEXT NOT NULL,
+                    comment TEXT NOT NULL, created_at REAL NOT NULL, client_id TEXT,
+                    authenticated_at REAL, last_authorized_at REAL, last_used_at REAL
+                )""")
+                db.execute(f"INSERT INTO legacy_connections ({columns}) SELECT {columns} FROM connections")
+                db.execute("DROP TABLE connections")
+                db.execute("ALTER TABLE legacy_connections RENAME TO connections")
+                self.assertEqual([], db.execute("PRAGMA foreign_key_check").fetchall())
+        finally:
+            db.close()
+
     def test_upgrade_preserves_active_grant_and_recovers_pruned_expiry(self):
         start = time.time()
         with patch("openkapsel.auth.oauth_store.time.time", return_value=start):
             token = self.issue()
-        with self.store._db() as db:
-            db.execute("ALTER TABLE connections DROP COLUMN grant_expires_at")
+        self._restore_legacy_connection_schema()
         self.store = OAuthStore(self.path)
         self.assertEqual(start + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
         self.assertEqual("Active", self.connection_status()["status"])
@@ -178,7 +198,7 @@ class OAuthStoreTests(unittest.TestCase):
         with patch("openkapsel.auth.oauth_store.time.time", return_value=start + REFRESH_SECONDS + 1):
             with self.store._db() as db:
                 self.store._prune(db)
-                db.execute("ALTER TABLE connections DROP COLUMN grant_expires_at")
+            self._restore_legacy_connection_schema()
             self.store = OAuthStore(self.path)
             self.assertEqual("Expired", self.connection_status()["status"])
             self.assertEqual(start + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
