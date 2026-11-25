@@ -210,6 +210,8 @@ class OAuthHandlersMixin(OAuthConsentMixin):
                         app_id=record.app_id,
                         workspace=record.path_prefix,
                     )
+                elif not static and self._form_one(form, "action") == "reconnect":
+                    store.reconnect(self._form_one(form, "connection_id"))
                 elif self._form_one(form, "action") == "delete":
                     store.delete(self._form_one(form, "connection_id"))
                 else:

@@ -11,8 +11,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
+from unittest.mock import patch
 
-from openkapsel.auth.oauth_store import OAuthError, OAuthStore, challenge
+from openkapsel.auth.oauth_store import ACCESS_SECONDS, REFRESH_SECONDS, OAuthError, OAuthStore, challenge
 from openkapsel.auth.security import hash_password
 from openkapsel.server import ServerConfig, create_server
 
@@ -85,6 +86,104 @@ class OAuthStoreTests(unittest.TestCase):
         data = self.path.read_bytes()
         for raw in (token["access_token"], token["refresh_token"], renewed["access_token"]):
             self.assertNotIn(raw.encode(), data)
+
+    def refresh(self, token):
+        return self.store.exchange(self.cid, {
+            "grant_type": "refresh_token", "client_id": self.client["client_id"],
+            "resource": self.resource, "refresh_token": token["refresh_token"],
+        }, self.resource, "none")
+
+    def connection_status(self):
+        return next(c for c in self.store.list() if c["id"] == self.cid)
+
+    def test_sliding_expiry_and_replay_after_original_deadline(self):
+        start = time.time()
+        day = 86400
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start):
+            token = self.issue()
+            self.assertEqual(ACCESS_SECONDS, token["expires_in"])
+            self.assertEqual(start + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start + 29 * day):
+            rotated = self.refresh(token)
+            self.assertEqual(start + 29 * day + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start + 31 * day):
+            # The original fixed grant would be expired, but the rotated token works.
+            latest = self.refresh(rotated)
+            self.assertEqual("Active", self.connection_status()["status"])
+            self.assertEqual(start + 31 * day + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
+            self.assertEqual(start, self.connection_status()["last_authorized_at"])
+            self.store.authenticate(self.cid, latest["access_token"])
+            # The consumed token is still a replay marker after its original expiry.
+            with self.assertRaisesRegex(OAuthError, "reuse detected"):
+                self.refresh(token)
+            self.assertEqual("Revoked", self.connection_status()["status"])
+            with self.assertRaises(OAuthError):
+                self.store.authenticate(self.cid, latest["access_token"])
+            with self.assertRaises(OAuthError):
+                self.store.reconnect(self.cid)
+
+    def test_expired_reconnect_preserves_url_and_requires_new_consent(self):
+        start = time.time()
+        original = self.store.get(self.cid)
+        self.assertEqual("Pending authorization", self.connection_status()["status"])
+        with self.assertRaises(OAuthError):
+            self.store.reconnect(self.cid)
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start):
+            token = self.issue()
+            with self.assertRaises(OAuthError):
+                self.store.reconnect(self.cid)
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start + REFRESH_SECONDS):
+            self.assertEqual("Expired", self.connection_status()["status"])
+            with self.assertRaises(OAuthError):
+                self.refresh(token)
+            with self.assertRaises(OAuthError):
+                self.store.authenticate(self.cid, token["access_token"])
+            # Even after pruning, retain the historical expiry for display.
+            rid = self.store.start(self.cid, self.params(), self.resource)
+            _, old_code = self.store.approve(rid)
+            self.assertEqual(start + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
+            self.store.reconnect(self.cid)
+            reset = self.connection_status()
+            for field in ("id", "app_id", "workspace", "comment", "created_at"):
+                self.assertEqual(original[field], reset[field])
+            self.assertEqual("Pending authorization", reset["status"])
+            self.assertIsNone(reset["grant_expires_at"])
+            self.assertIsNone(reset["client_id"])
+            with self.assertRaises(OAuthError):
+                self.store.reconnect(self.cid)
+            with self.assertRaises(OAuthError):
+                self.store.exchange(self.cid, self.form(old_code), self.resource, "none")
+            with self.store._db() as db:
+                for table in ("clients", "grants", "credentials", "requests"):
+                    self.assertEqual(0, db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0])
+            self.client = self.store.register(self.cid, {"redirect_uris": ["https://client.test/callback"], "token_endpoint_auth_method": "none"})
+            rid = self.store.start(self.cid, self.params(), self.resource)
+            self.assertEqual("Pending authorization", self.connection_status()["status"])
+            _, code = self.store.approve(rid)
+            self.assertEqual("Awaiting token exchange", self.connection_status()["status"])
+            renewed = self.store.exchange(self.cid, self.form(code), self.resource, "none")
+            self.assertEqual("Active", self.connection_status()["status"])
+            self.store.authenticate(self.cid, renewed["access_token"])
+
+    def test_upgrade_preserves_active_grant_and_recovers_pruned_expiry(self):
+        start = time.time()
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start):
+            token = self.issue()
+        with self.store._db() as db:
+            db.execute("ALTER TABLE connections DROP COLUMN grant_expires_at")
+        self.store = OAuthStore(self.path)
+        self.assertEqual(start + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
+        self.assertEqual("Active", self.connection_status()["status"])
+        self.store.authenticate(self.cid, token["access_token"])
+        with patch("openkapsel.auth.oauth_store.time.time", return_value=start + REFRESH_SECONDS + 1):
+            with self.store._db() as db:
+                self.store._prune(db)
+                db.execute("ALTER TABLE connections DROP COLUMN grant_expires_at")
+            self.store = OAuthStore(self.path)
+            self.assertEqual("Expired", self.connection_status()["status"])
+            self.assertEqual(start + REFRESH_SECONDS, self.connection_status()["grant_expires_at"])
+            self.store.reconnect(self.cid)
+            self.assertEqual("Pending authorization", self.connection_status()["status"])
 
     def test_cross_connection_and_delete_revoke(self):
         token = self.issue()
@@ -323,6 +422,41 @@ class OAuthHTTPTests(unittest.TestCase):
         self.assertEqual(303, status)
         status, _ = self.rpc(token["access_token"], "tools/list")
         self.assertEqual(404, status)
+
+    def test_admin_expiry_and_reconnect_enforce_csrf_and_server_status(self):
+        token, _, _ = self.authorize()
+        session = self.server.admin_sessions.create()
+        headers = {"Cookie": "ws_admin=" + session.id}
+        path = "/kapsel/admin/oauth"
+        form = {"action": "reconnect", "connection_id": self.cid, "csrf": session.csrf}
+        status, _, raw = self.request("GET", "/kapsel/admin", headers=headers)
+        self.assertEqual(200, status)
+        self.assertIn(b">Active</span>", raw)
+        self.assertIn(b"Expires:", raw)
+        self.assertNotIn(b'value="reconnect"', raw)
+        self.assertEqual(409, self.form(path, form, headers)[0])
+        self.assertEqual(200, self.rpc(token["access_token"], "tools/list")[0])
+        with self.server.oauth._db() as db:
+            expired = time.time() - 1
+            db.execute("UPDATE grants SET expires_at=? WHERE connection_id=?", (expired, self.cid))
+            db.execute("UPDATE connections SET grant_expires_at=? WHERE id=?", (expired, self.cid))
+        status, _, raw = self.request("GET", "/kapsel/admin", headers=headers)
+        self.assertEqual(200, status)
+        self.assertIn(b">Expired</span>", raw)
+        self.assertIn(b'value="reconnect"', raw)
+        self.assertEqual(401, self.form(path, form)[0])
+        self.assertEqual(403, self.form(path, {**form, "csrf": "wrong"}, headers)[0])
+        self.assertEqual(401, self.rpc(token["access_token"], "tools/list")[0])
+        self.assertEqual(303, self.form(path, form, headers)[0])
+        self.assertEqual(409, self.form(path, form, headers)[0])
+        status, _, raw = self.request("GET", "/kapsel/admin", headers=headers)
+        self.assertEqual(200, status)
+        self.assertIn(b">Pending authorization</span>", raw)
+        self.assertIn(self.resource.encode(), raw)
+        self.assertNotIn(b'value="reconnect"', raw)
+        fresh, _, _ = self.authorize()
+        self.assertEqual(200, self.rpc(fresh["access_token"], "tools/list")[0])
+        self.assertEqual(401, self.rpc(token["access_token"], "tools/list")[0])
 
     def test_confidential_client_and_workspace_disable(self):
         token, _, _ = self.authorize("client_secret_basic")

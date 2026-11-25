@@ -31,7 +31,7 @@ def render_connections(connections, records, csrf, admin_path, public_base_url, 
     for conn in connections:
         cid = conn["id"]
         record = records_by_id.get(conn["app_id"])
-        status = "Authenticated" if conn.get("authenticated_at") else "Awaiting token exchange" if conn.get("client_id") else "Pending authorization"
+        status = conn["status"] if not static else "Active"
         if record is None or not record.valid or record.path_prefix != conn["workspace"]:
             status = "Unavailable"
         metadata = json.loads(conn["metadata"]) if conn.get("metadata") else {}
@@ -54,14 +54,18 @@ def render_connections(connections, records, csrf, admin_path, public_base_url, 
             status_class = "" if status == "Active" else " off"
             status_line = f'''<div class="connection-status-row"><span class="badge{status_class}">{status}</span><span class="muted">Expires: {stamp(conn['expires_at'])}</span></div>'''
         else:
-            status_class = " off" if status == "Unavailable" else ""
-            status_line = f'''<div class="connection-status-row"><span class="badge{status_class}">{status}</span></div>'''
+            status_class = " off" if status in {"Unavailable", "Expired", "Revoked"} else ""
+            status_line = f'''<div class="connection-status-row"><span class="badge{status_class}">{status}</span><span class="muted">Expires: {stamp(conn.get('grant_expires_at')) if conn.get('grant_expires_at') is not None else 'Not authorized'}</span></div>'''
+        reconnect = ''
+        if not static and conn["status"] == "Expired":
+            reconnect = f'''<form method="post" action="{esc(action_path)}" onsubmit="return confirm('Reset the expired OAuth registration and credentials? Reconnect in your MCP client using the same URL.')">{common}<input type="hidden" name="action" value="reconnect"><input type="hidden" name="connection_id" value="{cid}"><button>Reconnect</button></form>'''
         group = groups.setdefault(conn['workspace'], [])
         group.append(f'''<section class="card"><h3>{esc(conn['comment'])}</h3>
             {status_line}
             <code id="oauth-{cid}" style="overflow-wrap:anywhere">{esc(url)}</code>
             <div class="actions"><button type="button" onclick="copyToken('oauth-{cid}',this)">Copy MCP URL</button>{copy_json}</div>
             {edit}
+            {reconnect}
             <p class="muted">Created: {stamp(conn['created_at'])}<br>Last used: {stamp(conn['last_used_at'])}</p>
             <details><summary>Client registration</summary><p>First authorized: {stamp(conn.get('authenticated_at'))}<br>Last authorized: {stamp(conn.get('last_authorized_at'))}<br>Client: {esc(metadata.get('client_name', 'Not bound'))}<br>Client ID: {esc(conn.get('client_id') or 'Not bound')}</p><p style="overflow-wrap:anywhere">Redirect URIs:<br>{callbacks}</p></details>
             <form method="post" action="{esc(action_path)}" onsubmit="return confirm('Delete this connection and revoke its credentials?')">{common}<input type="hidden" name="action" value="delete"><input type="hidden" name="connection_id" value="{cid}"><button class="danger">Delete connection</button></form></section>''')

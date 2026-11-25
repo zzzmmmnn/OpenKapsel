@@ -54,7 +54,7 @@ class OAuthStore:
                     id TEXT PRIMARY KEY, app_id TEXT NOT NULL, workspace TEXT NOT NULL,
                     comment TEXT NOT NULL, created_at REAL NOT NULL,
                     client_id TEXT, authenticated_at REAL, last_authorized_at REAL,
-                    last_used_at REAL
+                    last_used_at REAL, grant_expires_at REAL
                 );
                 CREATE TABLE IF NOT EXISTS clients (
                     id TEXT PRIMARY KEY, connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
@@ -76,6 +76,16 @@ class OAuthStore:
                 );
                 CREATE INDEX IF NOT EXISTS credentials_grant ON credentials(grant_id);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            connection_columns = {row["name"] for row in db.execute("PRAGMA table_info(connections)")}
+            if "grant_expires_at" not in connection_columns:
+                db.execute("ALTER TABLE connections ADD COLUMN grant_expires_at REAL")
+                # Existing grants had a fixed lifetime. Even if pruning already
+                # removed the grant, the last authorization identifies its expiry.
+                db.execute("""UPDATE connections SET grant_expires_at=COALESCE(
+                    (SELECT MAX(expires_at) FROM grants WHERE connection_id=connections.id),
+                    last_authorized_at + ?) WHERE last_authorized_at IS NOT NULL""",
+                    (REFRESH_SECONDS,))
             columns = {row["name"] for row in db.execute("PRAGMA table_info(requests)")}
             for name in ("app_id", "workspace"):
                 if name not in columns:
@@ -151,9 +161,47 @@ class OAuthStore:
                 (comment, *binding, cid),
             )
 
+    @staticmethod
+    def _status(conn, active: bool, now: float) -> str:
+        if active:
+            return "Active"
+        expiry = conn["grant_expires_at"]
+        if expiry is not None:
+            return "Expired" if expiry <= now else "Revoked"
+        return "Awaiting token exchange" if conn["client_id"] else "Pending authorization"
+
     def list(self) -> list[dict]:
         with self._db() as db:
-            return [dict(row) for row in db.execute("SELECT connections.*, clients.metadata FROM connections LEFT JOIN clients ON clients.id=connections.client_id ORDER BY created_at DESC")]
+            now = time.time()
+            rows = db.execute("""SELECT connections.*, clients.metadata,
+                EXISTS(SELECT 1 FROM grants WHERE connection_id=connections.id
+                    AND revoked=0 AND expires_at>?) AS active_grant
+                FROM connections LEFT JOIN clients ON clients.id=connections.client_id
+                ORDER BY created_at DESC""", (now,))
+            result = []
+            for row in rows:
+                conn = dict(row)
+                conn["status"] = self._status(conn, bool(conn.pop("active_grant")), now)
+                result.append(conn)
+            return result
+
+    def reconnect(self, cid: str) -> None:
+        """Release an expired binding without changing its URL or workspace."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            conn = self._connection(db, cid)
+            now = time.time()
+            active = db.execute("SELECT 1 FROM grants WHERE connection_id=? AND revoked=0 AND expires_at>?",
+                                (cid, now)).fetchone()
+            if self._status(conn, bool(active), now) != "Expired":
+                raise OAuthError("invalid_request", "Only expired OAuth connections can reconnect", 409)
+            # Invalidate even pending codes/registrations. A fresh registration
+            # must obtain the same workspace-owner approval as a new connection.
+            db.execute("DELETE FROM requests WHERE connection_id=?", (cid,))
+            db.execute("DELETE FROM grants WHERE connection_id=?", (cid,))
+            db.execute("DELETE FROM clients WHERE connection_id=?", (cid,))
+            db.execute("""UPDATE connections SET client_id=NULL, authenticated_at=NULL,
+                last_authorized_at=NULL, last_used_at=NULL, grant_expires_at=NULL WHERE id=?""", (cid,))
 
     def delete(self, cid: str) -> None:
         with self._db() as db:
@@ -198,7 +246,7 @@ class OAuthStore:
             self._prune(db)
             conn = self._connection(db, cid)
             if conn["client_id"]:
-                raise OAuthError("invalid_client_metadata", "Connection is already bound; create a new connection")
+                raise OAuthError("invalid_client_metadata", "Connection is already bound; use the registered client or reconnect an expired connection in administration")
             if db.execute("SELECT COUNT(*) FROM clients WHERE connection_id=?", (cid,)).fetchone()[0] >= 32:
                 raise OAuthError("temporarily_unavailable", "Registration limit reached; retry later", 429)
             db.execute("INSERT INTO clients VALUES(?,?,?,?,?)", (result["client_id"], cid, json.dumps(result), digest(secret) if secret else None, time.time()))
@@ -310,18 +358,25 @@ class OAuthStore:
                 gid = token_urlsafe_alnum(24)
                 expiry = now + REFRESH_SECONDS
                 db.execute("INSERT INTO grants VALUES(?,?,?,?,0)", (gid, cid, client["id"], expiry))
-                db.execute("UPDATE connections SET authenticated_at=COALESCE(authenticated_at,?),last_authorized_at=? WHERE id=?", (now, now, cid))
+                db.execute("UPDATE connections SET authenticated_at=COALESCE(authenticated_at,?),last_authorized_at=?,grant_expires_at=? WHERE id=?", (now, now, expiry, cid))
                 result = self._issue(db, gid, expiry)
             elif form.get("grant_type") == "refresh_token":
                 row = db.execute("SELECT credentials.*,grants.connection_id,grants.client_id,grants.revoked,grants.expires_at AS grant_expiry FROM credentials JOIN grants ON grants.id=credentials.grant_id WHERE hash=? AND kind='refresh'", (digest(form.get("refresh_token", "")),)).fetchone()
-                if row is None or row["connection_id"] != cid or row["client_id"] != client["id"] or row["revoked"] or row["expires_at"] <= now:
+                if row is None or row["connection_id"] != cid or row["client_id"] != client["id"] or row["revoked"] or row["grant_expiry"] <= now:
                     raise OAuthError("invalid_grant", "Invalid or expired refresh token")
                 if row["used"]:
+                    # A rotated token remains a replay marker for the entire
+                    # sliding grant lifetime, even beyond its original expiry.
                     db.execute("UPDATE grants SET revoked=1 WHERE id=?", (row["grant_id"],))
                     failure = OAuthError("invalid_grant", "Refresh token reuse detected; authorization revoked")
                 else:
+                    if row["expires_at"] <= now:
+                        raise OAuthError("invalid_grant", "Invalid or expired refresh token")
+                    expiry = now + REFRESH_SECONDS
                     db.execute("UPDATE credentials SET used=1 WHERE hash=?", (row["hash"],))
-                    result = self._issue(db, row["grant_id"], row["grant_expiry"])
+                    db.execute("UPDATE grants SET expires_at=? WHERE id=?", (expiry, row["grant_id"]))
+                    db.execute("UPDATE connections SET grant_expires_at=? WHERE id=?", (expiry, cid))
+                    result = self._issue(db, row["grant_id"], expiry)
             else:
                 raise OAuthError("unsupported_grant_type", "Unsupported grant type")
         if failure:
