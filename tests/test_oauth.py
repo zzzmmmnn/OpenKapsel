@@ -520,6 +520,80 @@ class OAuthHTTPTests(unittest.TestCase):
         self.assertEqual(401, status)
         self.assertEqual(401, self.rpc(self.record.control_token, "tools/list")[0])
 
+    def test_oauth_mcp_fs_copy_and_transfer_status(self):
+        token, _, _ = self.authorize()
+        access = token["access_token"]
+        status, listed = self.rpc(access, "tools/list")
+        self.assertEqual(200, status, listed)
+        tool_names = {tool["name"] for tool in listed["result"]["tools"]}
+        self.assertIn("fs_copy", tool_names)
+
+        status, conv = self.rpc(access, "tools/call", {
+            "name": "conversation_create",
+            "arguments": {
+                "conversation_id": 0,
+                "entries": [
+                    {"role": "user", "content": "copy hello.txt"},
+                    {"role": "ai", "content": "starting copy"},
+                ],
+            },
+        })
+        self.assertEqual(200, status, conv)
+        nonce = conv["result"]["structuredContent"]["writer_nonce"]
+
+        status, plan = self.rpc(access, "tools/call", {
+            "name": "context_add",
+            "arguments": {
+                "type": "plan",
+                "conversation_id": 0,
+                "writer_nonce": nonce,
+                "conversation_entries": [{"role": "ai", "content": "plan for copy"}],
+                "taskname": "copy-test",
+                "content": "Test fs_copy via OAuth MCP",
+                "todos": [],
+            },
+        })
+        self.assertEqual(200, status, plan)
+        plan_id = plan["result"]["structuredContent"]["id"]
+
+        status, copied = self.rpc(access, "tools/call", {
+            "name": "fs_copy",
+            "arguments": {
+                "source": "hello.txt",
+                "destination": "hello-copy.txt",
+                "plan_id": plan_id,
+                "taskname": "copy-test",
+                "message": "copy hello.txt via OAuth MCP",
+            },
+        })
+        self.assertEqual(200, status, copied)
+        self.assertFalse(copied["result"].get("isError"), copied)
+        job = copied["result"]["structuredContent"]
+        self.assertFalse(job["move"])
+        tid = job["id"]
+
+        final_state = job["state"]
+        for _ in range(50):
+            if final_state in {"completed", "failed", "cancelled"}:
+                break
+            time.sleep(0.05)
+            status, polled = self.rpc(access, "tools/call", {
+                "name": "capability_call",
+                "arguments": {
+                    "family": "file_transfer",
+                    "operation": "transfer_get",
+                    "args": {"transfer_id": tid},
+                },
+            })
+            self.assertEqual(200, status, polled)
+            self.assertFalse(polled["result"].get("isError"), polled)
+            final_state = polled["result"]["structuredContent"]["state"]
+        self.assertEqual("completed", final_state)
+
+        ws_dir = Path(self.temp.name) / "workspace" / self.record.path_prefix
+        expected = (ws_dir / "hello.txt").read_text(encoding="utf-8")
+        self.assertEqual(expected, (ws_dir / "hello-copy.txt").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

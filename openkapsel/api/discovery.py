@@ -2531,10 +2531,19 @@ class DiscoveryMixin:
         payload.pop("skills", None)
         payload.pop("endpoint_defaults", None)
         if isinstance(payload.get("workflow"), list):
-            payload["workflow"] = [
-                item for item in payload["workflow"]
-                if "Skill" not in item
-            ]
+            rest_only_prefixes = (
+                "Use /fs/query/",
+                "Use /fs/read/",
+                "Use /fs/write/",
+                "Use the env endpoint ",
+            )
+            filtered_workflow = []
+            for item in payload["workflow"]:
+                if "Skill" in item or item.startswith(rest_only_prefixes):
+                    continue
+                cleaned = item.replace(" REST uses the corresponding /upload routes.", "")
+                filtered_workflow.append(cleaned)
+            payload["workflow"] = filtered_workflow
         if section == "main":
             for key in (
                 "restricted_http", "path_rules", "limits", "errors",

@@ -805,6 +805,7 @@ class McpHandlersMixin:
             "fs_replace_large": self._handle_fs_replace_large,
             "fs_mkdir": self._handle_fs_mkdir,
             "fs_move": self._handle_fs_move,
+            "fs_copy": self._handle_file_copy,
             "recycle_restore": self._handle_recycle_restore,
             "shell_exec": self._handle_shell_exec,
             "shell_request_approval": self._handle_shell_approval_request,
@@ -896,6 +897,16 @@ class McpHandlersMixin:
                     return self._mcp_read_binary_chunk(arguments)
             elif name == "fs_download":
                 return self._mcp_prepare_download(arguments)
+            elif name == "fs_transfer_get":
+                original_command = self.command
+                self.command = "GET"
+                try:
+                    self._handle_file_transfer(str(arguments["transfer_id"]))
+                finally:
+                    self.command = original_command
+            elif name == "fs_transfer_control":
+                self._mcp_tool_arguments = arguments
+                self._handle_file_transfer(f"{arguments['action']}/{arguments['transfer_id']}")
             elif name == "web_preview_url":
                 return self._mcp_web_preview_url(arguments)
             elif name == "upload_chunk":

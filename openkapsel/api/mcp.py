@@ -820,6 +820,45 @@ ALL_TOOLS: tuple[dict[str, Any], ...] = (
         destructive=True,
     ),
     _tool(
+        "fs_copy",
+        "Copy path",
+        "Start a bounded, resumable async file or directory copy (supports cross-root copies between server and mappings). Destination parent must exist; never overwrites.",
+        _object_schema(
+            {
+                "source": PATH,
+                "destination": PATH,
+            },
+            ("source", "destination"),
+        ),
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+    ),
+    _tool(
+        "fs_transfer_get",
+        "Transfer status",
+        "Get async copy/move transfer status.",
+        _object_schema(
+            {"transfer_id": {"type": "string", "minLength": 24, "maxLength": 24}},
+            ("transfer_id",),
+        ),
+        read_only=True,
+    ),
+    _tool(
+        "fs_transfer_control",
+        "Control transfer",
+        "Cancel or resume an async copy/move transfer.",
+        _object_schema(
+            {
+                "transfer_id": {"type": "string", "minLength": 24, "maxLength": 24},
+                "action": {"type": "string", "enum": ["cancel", "resume"]},
+            },
+            ("transfer_id", "action"),
+        ),
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool(
         "fs_delete",
         "Recycle path",
         "Transactionally recycle a file or directory. Requires the exact current ETag returned by fs_stat or read_files.",
@@ -1175,6 +1214,8 @@ _AUXILIARY_OPERATION_MAP: dict[
         "read_binary": ("fs_read_binary", None, None, ("path",), "sync"),
         "read_large": ("fs_read_large", None, None, ("path", "offset", "length"), "sync"),
         "replace_large": ("fs_replace_large", None, None, ("path", "offset", "length", "data_base64", "expected_etag", "expected_range_sha256"), "sync"),
+        "transfer_get": ("fs_transfer_get", None, None, ("transfer_id",), "sync"),
+        "transfer_control": ("fs_transfer_control", None, None, ("transfer_id", "action"), "sync"),
     },
     "upload": {
         "create": ("upload_create", None, None, ("path", "size"), "sync"),
@@ -1243,7 +1284,7 @@ def _authorized_tool_names(record: TokenRecord, recycle_enabled: bool) -> set[st
             "conversation_query", "context_query", "context_plan_tree",
             "memory_query", "memory_get", "memory_project",
             "fs_list", "fs_stat", "fs_read_binary", "fs_read_large", "fs_download",
-            "fs_find", "fs_grep", "fs_tree",
+            "fs_transfer_get", "fs_find", "fs_grep", "fs_tree",
         })
         if record.can_preview:
             names.add("web_preview_url")
@@ -1255,6 +1296,8 @@ def _authorized_tool_names(record: TokenRecord, recycle_enabled: bool) -> set[st
             "fs_move", "upload_create", "upload_chunk", "upload_status", "upload_commit",
             "upload_cancel",
         })
+        if record.can_read:
+            names.update({"fs_copy", "fs_transfer_control"})
         if recycle_enabled:
             names.update({"fs_delete", "recycle_restore"})
     if record.can_read or record.can_write:
