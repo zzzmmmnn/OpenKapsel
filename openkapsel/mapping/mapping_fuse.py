@@ -8,6 +8,7 @@ import errno
 import os
 import socket
 import stat
+import threading
 import time
 
 from openkapsel.mapping.mapping_transport import CHUNK_SIZE, encode, recv_line
@@ -18,6 +19,7 @@ class RemoteFilesystem:
         self.socket_path, self.mapping_id = socket_path, mapping_id
         self.handles = {}
         self.next_handle = 1
+        self._handles_lock = threading.Lock()
         self.uid, self.gid = os.getuid(), os.getgid()
 
     def rpc(self, op, **args):
@@ -63,41 +65,48 @@ class RemoteFilesystem:
             if offset >= page["total"] or not page["names"]:
                 break
 
+    def _alloc_handle(self, remote):
+        with self._handles_lock:
+            handle = self.next_handle
+            self.next_handle += 1
+            self.handles[handle] = remote
+            return handle
+
+    def _get_handle(self, fh):
+        with self._handles_lock:
+            return self.handles[fh]
+
     def open(self, path, flags):
         mode = {os.O_RDONLY: "r", os.O_WRONLY: "w", os.O_RDWR: "rw"}[flags & os.O_ACCMODE]
         remote = self.rpc("open", path=self.relative(path), mode=mode, truncate=bool(flags & os.O_TRUNC))
-        handle = self.next_handle
-        self.next_handle += 1
-        self.handles[handle] = remote
-        return handle
+        return self._alloc_handle(remote)
 
     def create(self, path, mode, fi=None):
         remote = self.rpc("create", path=self.relative(path), mode="rw")
-        handle = self.next_handle
-        self.next_handle += 1
-        self.handles[handle] = remote
-        return handle
+        return self._alloc_handle(remote)
 
     def read(self, path, size, offset, fh):
-        return base64.b64decode(self.rpc("read", handle=self.handles[fh], size=min(size, CHUNK_SIZE), offset=offset), validate=True)
+        return base64.b64decode(self.rpc("read", handle=self._get_handle(fh), size=min(size, CHUNK_SIZE), offset=offset), validate=True)
 
     def write(self, path, data, offset, fh):
+        remote = self._get_handle(fh)
         done = 0
         while done < len(data):
             chunk = data[done:done + CHUNK_SIZE]
-            written = self.rpc("write", handle=self.handles[fh], data=base64.b64encode(chunk).decode(), offset=offset + done)
+            written = self.rpc("write", handle=remote, data=base64.b64encode(chunk).decode(), offset=offset + done)
             if not isinstance(written, int) or written <= 0 or written > len(chunk):
                 raise OSError(errno.EIO, "invalid client write result")
             done += written
         return done
 
     def release(self, path, fh):
-        remote = self.handles.pop(fh)
+        with self._handles_lock:
+            remote = self.handles.pop(fh)
         self.rpc("close", handle=remote)
         return 0
 
     def flush(self, path, fh):
-        self.rpc("flush", handle=self.handles[fh])
+        self.rpc("flush", handle=self._get_handle(fh))
         return 0
 
     def fsync(self, path, datasync, fh):
@@ -121,7 +130,7 @@ class RemoteFilesystem:
 
     def truncate(self, path, length, fh=None):
         if fh is not None:
-            self.rpc("truncate_handle", handle=self.handles[fh], size=length)
+            self.rpc("truncate_handle", handle=self._get_handle(fh), size=length)
         else:
             self.rpc("truncate", path=self.relative(path), size=length)
         return 0
@@ -154,7 +163,7 @@ def main():
                 raise FuseOSError(getattr(exc, "errno", None) or errno.EIO) from None
 
     FUSE(OperationsAdapter(args.socket, args.id), args.mount, foreground=True,
-         nothreads=True, fsname="openkapsel-" + args.id, subtype="openkapsel",
+         nothreads=False, fsname="openkapsel-" + args.id, subtype="openkapsel",
          attr_timeout=0, entry_timeout=0, negative_timeout=0, direct_io=True,
          nodev=True, nosuid=True)
 

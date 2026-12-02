@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import stat
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -33,7 +35,12 @@ def full_shell_process_environment(scope_root: Path) -> dict[str, str]:
     return environment
 
 
-def validated_path_grants(record: TokenRecord, scope_root: Path | None = None) -> tuple[PathGrant, ...]:
+def validated_path_grants(
+    record: TokenRecord,
+    scope_root: Path | None = None,
+    *,
+    mapping_roots: tuple[Path, ...] = (),
+) -> tuple[PathGrant, ...]:
     from openkapsel.auth.path_access import existing_pattern_masks
     literal = []
     for grant in record.allowed_paths:
@@ -73,7 +80,8 @@ def validated_path_grants(record: TokenRecord, scope_root: Path | None = None) -
         matches = tuple(
             item for base in dict.fromkeys(scan_roots)
             for item in existing_pattern_masks(
-                base, record.can_write, record.allowed_paths))
+                base, record.can_write, record.allowed_paths,
+                skip_roots=mapping_roots))
     except (OSError, ValueError) as exc:
         raise ApiError(503, "sandbox_unavailable",
                        "cannot apply default named-file protections") from exc
@@ -148,7 +156,13 @@ def sandbox_hidden_paths(scope_root: Path, *, mapping_roots=(), grants=()) -> tu
     return tuple(reduced)
 
 
-def resolve_shell_cwd(scope_root: Path, record: TokenRecord, value: str) -> Path:
+def resolve_shell_cwd(
+    scope_root: Path,
+    record: TokenRecord,
+    value: str,
+    *,
+    mappings: Any = None,
+) -> Path:
     if not isinstance(value, str):
         raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "cwd must be a string")
     if "\x00" in value:
@@ -159,16 +173,40 @@ def resolve_shell_cwd(scope_root: Path, record: TokenRecord, value: str) -> Path
         )
     raw = Path(value or ".").expanduser()
     candidate = raw if raw.is_absolute() else scope_root / raw
-    try:
-        resolved = candidate.resolve(strict=True)
-    except (OSError, ValueError):
-        raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory") from None
-    if not resolved.is_dir():
-        raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory")
-    # Refuse configured protection before accepting a path merely because it
-    # is inside the workspace. The sandbox also masks it, but resolving cwd
-    # to an inaccessible directory must fail rather than launching a job.
-    policy = effective_path_access(resolved, scope_root, record.can_write, record.allowed_paths)
+    abs_candidate = Path(os.path.abspath(candidate))
+    mapping_row = mappings.at_path(abs_candidate) if mappings is not None else None
+    if mapping_row is not None:
+        mount_root = mappings.mount_path(mapping_row)
+        rel = abs_candidate.relative_to(mount_root).as_posix()
+        try:
+            details = mappings.call(mapping_row["id"], "stat", {"path": rel}, retry=False)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory") from None
+            raise ApiError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "mapping_unavailable",
+                str(exc) or "mapping client is unavailable",
+                {"errno": exc.errno},
+            ) from None
+        if not isinstance(details, dict) or not stat.S_ISDIR(int(details.get("st_mode", 0))):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory")
+        resolved = abs_candidate
+        policy = effective_path_access(
+            resolved, scope_root, record.can_write, record.allowed_paths,
+            resolve_symlinks=False,
+        )
+    else:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except (OSError, ValueError):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory") from None
+        if not resolved.is_dir():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory")
+        # Refuse configured protection before accepting a path merely because it
+        # is inside the workspace. The sandbox also masks it, but resolving cwd
+        # to an inaccessible directory must fail rather than launching a job.
+        policy = effective_path_access(resolved, scope_root, record.can_write, record.allowed_paths)
     if policy in {"protect", "deny"}:
         raise ApiError(HTTPStatus.FORBIDDEN, "path_access_denied", "Shell cwd is protected or denied")
     try:
@@ -223,6 +261,7 @@ def sandbox_launch(
         ) from None
     manager = getattr(server, "mappings", None)
     rows = manager.store.list(record.path_prefix) if manager is not None else []
+    mapping_roots = tuple(manager.mount_path(r) for r in rows)
     native = tuple(manager.mount_path(r) for r in rows if r["id"] in mount_ids)
     denied = tuple(manager.mount_path(r) for r in rows if r["id"] not in mount_ids)
     spec = SandboxSpec(
@@ -236,11 +275,8 @@ def sandbox_launch(
         network_mode=record.network_mode,
         allowed_domains=record.allowed_domains,
         proxy_root=server.config.network_proxy_dir,
-        allowed_paths=validated_path_grants(record, scope_root),
-        hidden_paths=sandbox_hidden_paths(scope_root, mapping_roots=(
-            tuple(server.mappings.mount_path(row) for row in server.mappings.store.list(record.path_prefix))
-            if hasattr(server, "mappings") else ()
-        ), grants=record.allowed_paths),
+        allowed_paths=validated_path_grants(record, scope_root, mapping_roots=mapping_roots),
+        hidden_paths=sandbox_hidden_paths(scope_root, mapping_roots=mapping_roots, grants=record.allowed_paths),
         limits=SandboxLimits(
             max_processes=record.sandbox_max_processes,
             memory_bytes=record.sandbox_memory_mb * 1024 * 1024,
@@ -276,10 +312,12 @@ def start_shell_task(server, record, scope_root, *, command, cwd_value,
     raw = Path(cwd_value or ".").expanduser()
     candidate = Path(os.path.abspath(raw if raw.is_absolute() else scope_root / raw))
     manager = getattr(server, "mappings", None)
-    if manager is None or manager.at_path(candidate) is None:
+    in_mapping = manager is not None and manager.at_path(candidate) is not None
+    if not in_mapping:
         candidate = candidate.resolve(strict=False)
     policy = effective_path_access(candidate, scope_root, record.can_write,
-                                  record.allowed_paths)
+                                  record.allowed_paths,
+                                  resolve_symlinks=not in_mapping)
     if policy in (None, "deny"):
         raise ApiError(403, "path_outside_scope", "cwd is denied or outside authorized paths")
     lease = None
@@ -330,7 +368,10 @@ def _start_shell_task(
             "command_too_large",
             "command is empty or too long",
         )
-    cwd = resolve_shell_cwd(scope_root, record, cwd_value)
+    cwd = resolve_shell_cwd(
+        scope_root, record, cwd_value,
+        mappings=getattr(server, "mappings", None),
+    )
     if timeout_seconds is not None and (
         isinstance(timeout_seconds, bool)
         or not isinstance(timeout_seconds, (int, float))

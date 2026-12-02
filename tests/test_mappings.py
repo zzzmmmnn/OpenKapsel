@@ -820,3 +820,87 @@ class FileTransferTests(unittest.TestCase):
             self.assertEqual(job["state"], "completed", job["error"])
             self.assertEqual((scope / "copy").read_bytes(), b"x" * 300000)
             transfers.close()
+
+    def test_path_is_mounted_reads_mountinfo_without_ismount_stat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake_mountinfo = Path(directory) / "mountinfo"
+            target = Path("/var/lib/openkapsel/workspace/demo/my map")
+            fake_mountinfo.write_text(
+                r"42 1 0:55 / /var/lib/openkapsel/workspace/demo/my\040map rw - fuse.openkapsel openkapsel-x rw" + "\n",
+                encoding="utf-8",
+            )
+            real_path = Path
+            def fake_path_factory(arg):
+                if arg == "/proc/self/mountinfo":
+                    return fake_mountinfo
+                return real_path(arg)
+            with patch("openkapsel.mapping.mapping_manager.Path", side_effect=fake_path_factory),                  patch("openkapsel.mapping.mapping_manager.os.path.ismount", side_effect=AssertionError("must not stat FUSE")):
+                self.assertTrue(MappingManager._path_is_mounted(target))
+                self.assertFalse(MappingManager._path_is_mounted(Path("/var/lib/openkapsel/workspace/demo/other")))
+
+    def test_validated_path_grants_skips_mapping_roots(self):
+        from types import SimpleNamespace
+        from openkapsel.auth.tokens import PathGrant
+        from openkapsel.execution.shell_execution import validated_path_grants
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Path(directory).resolve() / "project"
+            scope.mkdir()
+            (scope / "secret.txt").write_text("SECRET=1\n", encoding="utf-8")
+            mapped = scope / "remote"
+            mapped.mkdir()
+            (mapped / "secret.txt").write_text("REMOTE=1\n", encoding="utf-8")
+            fake = SimpleNamespace(
+                can_write=True,
+                allowed_paths=(PathGrant("*/secret.txt", access="ro"),),
+            )
+            grants = validated_path_grants(fake, scope, mapping_roots=(mapped,))
+            paths = {g.path for g in grants}
+            self.assertIn(str(scope / "secret.txt"), paths)
+            self.assertNotIn(str(mapped / "secret.txt"), paths)
+
+    def test_resolve_shell_cwd_uses_mapping_rpc_and_fails_fast_offline(self):
+        import errno as _errno
+        import stat as _stat
+        from types import SimpleNamespace
+        from openkapsel.errors import ApiError
+        from openkapsel.execution.shell_execution import resolve_shell_cwd
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            scope = root / "project"
+            scope.mkdir()
+            mappings = MappingManager(root, root / "state")
+            row, _ = mappings.store.create("project", "laptop", writable=True)
+            fake_record = SimpleNamespace(can_write=True, allowed_paths=())
+
+            calls = []
+            def ok_call(mid, op, args, *, retry=True):
+                calls.append((mid, op, args, retry))
+                return {"st_mode": _stat.S_IFDIR | 0o755}
+
+            with patch.object(mappings, "call", side_effect=ok_call):
+                resolved = resolve_shell_cwd(scope, fake_record, "laptop/sub", mappings=mappings)
+            self.assertEqual(scope / "laptop" / "sub", resolved)
+            self.assertEqual([(row["id"], "stat", {"path": "sub"}, False)], calls)
+
+            with patch.object(mappings, "call", side_effect=OSError(_errno.EHOSTDOWN, "mapping client is offline")):
+                with self.assertRaises(ApiError) as ctx:
+                    resolve_shell_cwd(scope, fake_record, "laptop/sub", mappings=mappings)
+            self.assertEqual(503, ctx.exception.status)
+            self.assertEqual("mapping_unavailable", ctx.exception.code)
+
+    def test_fuse_remote_filesystem_handle_allocation_is_thread_safe(self):
+        from openkapsel.mapping.mapping_fuse import RemoteFilesystem
+        fs = RemoteFilesystem("/tmp/unused.sock", "a" * 24)
+        allocated = []
+        lock = threading.Lock()
+        with patch.object(fs, "rpc", side_effect=lambda op, **kw: f"remote-{kw.get('path')}"):
+            def worker(idx):
+                fh = fs.open(f"/f{idx}", os.O_RDONLY)
+                with lock:
+                    allocated.append(fh)
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+        self.assertEqual(20, len(set(allocated)))

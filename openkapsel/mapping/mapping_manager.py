@@ -59,17 +59,39 @@ class MappingManager:
             # an inaccessible reservation so missed native access fails closed.
             for row in self.store.list():
                 try:
-                    if os.path.ismount(self.mount_path(row)):
+                    if self._path_is_mounted(self.mount_path(row)):
                         self.unmount(row)
                     self.prepare(row)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     LOG.error("Could not reserve mapping path %s", row["id"])
 
+    @staticmethod
+    def _path_is_mounted(path: Path) -> bool:
+        """Check mount status without statting a potentially blocked FUSE root."""
+        mountinfo = Path("/proc/self/mountinfo")
+        if mountinfo.is_file():
+            escaped = (
+                str(path)
+                .replace("\\", "\\134")
+                .replace(" ", "\\040")
+                .replace("\t", "\\011")
+                .replace("\n", "\\012")
+            )
+            try:
+                for line in mountinfo.read_text(encoding="utf-8", errors="surrogateescape").splitlines():
+                    fields = line.split()
+                    if len(fields) > 4 and fields[4] == escaped:
+                        return True
+                return False
+            except OSError:
+                pass
+        return os.path.ismount(path)
+
     def prepare(self, row):
         """Reserve a name without exposing a writable local backing directory."""
         with self.lock:
             path = self.mount_path(row)
-            if os.path.ismount(path):
+            if self._path_is_mounted(path):
                 return path
             if path.is_symlink():
                 raise ValueError("mapping mountpoint cannot be a symlink")
@@ -233,7 +255,7 @@ class MappingManager:
             if old and old.poll() is None:
                 return
             path = self.mount_path(row)
-            if os.path.ismount(path):
+            if self._path_is_mounted(path):
                 # A stale mount from an earlier service process must be detached
                 # before starting a new generation.
                 subprocess.run([self._fusermount(), "-uz", str(path)], check=True, capture_output=True, timeout=10)
@@ -253,7 +275,7 @@ class MappingManager:
             self.workers[row["id"]] = process
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
-                if os.path.ismount(path):
+                if self._path_is_mounted(path):
                     os.fchmod(backing_fd, 0)
                     os.close(backing_fd)
                     return
@@ -270,7 +292,7 @@ class MappingManager:
         from openkapsel.workspace.workspace_images import WorkspaceImageError
         path = self.mount_path(row)
         backing_fd = None
-        if not os.path.ismount(path):
+        if not self._path_is_mounted(path):
             if path.is_symlink():
                 raise ValueError("mapping mountpoint cannot be a symlink")
             path.mkdir(mode=0o700, exist_ok=True)
@@ -280,7 +302,7 @@ class MappingManager:
             backing_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self.mount_helper._request("mapping_mount", id=row["id"], workspace=row["workspace"], name=row["name"])
-            if not os.path.ismount(path):
+            if not self._path_is_mounted(path):
                 raise OSError(errno.EIO, "host mapping is not visible in service namespace")
             self.host_mounts.add(row["id"])
         except WorkspaceImageError as exc:
@@ -770,14 +792,14 @@ class MappingManager:
             if self.mount_helper is not None:
                 from openkapsel.workspace.workspace_images import WorkspaceImageError
                 try:
-                    if row["id"] in self.host_mounts or os.path.ismount(path):
+                    if row["id"] in self.host_mounts or self._path_is_mounted(path):
                         self.mount_helper._request("mapping_unmount", id=row["id"], workspace=row["workspace"], name=row["name"])
                     self.host_mounts.discard(row["id"])
                 except WorkspaceImageError as exc:
                     raise OSError(errno.EIO, str(exc)) from None
             else:
                 process = self.workers.get(row["id"])
-                if os.path.ismount(path):
+                if self._path_is_mounted(path):
                     subprocess.run([self._fusermount(), "-uz", str(path)], check=True, capture_output=True, timeout=10)
                 if process and process.poll() is None:
                     process.terminate()
