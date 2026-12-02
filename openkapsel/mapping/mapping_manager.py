@@ -429,12 +429,12 @@ class MappingManager:
             True,
         )
 
-    def call(self, mid, op, args, *, generation=None, retry=True):
+    def call(self, mid, op, args, *, generation=None, retry=True, timeout_seconds=None):
         with self.lock:
             current_session = self.sessions.get(mid)
         replayable_after_send = self._call_retryable(current_session, op, args, generation)
         try:
-            return self._call_once(mid, op, args, generation=generation)
+            return self._call_once(mid, op, args, generation=generation, timeout_seconds=timeout_seconds)
         except MappingSessionDisconnected as first_error:
             if not retry:
                 raise
@@ -447,9 +447,9 @@ class MappingManager:
                 MAPPING_RPC_RETRY_DELAY_SECONDS,
             )
             time.sleep(MAPPING_RPC_RETRY_DELAY_SECONDS)
-            return self._call_once(mid, op, args, generation=generation)
+            return self._call_once(mid, op, args, generation=generation, timeout_seconds=timeout_seconds)
 
-    def _call_once(self, mid, op, args, *, generation=None):
+    def _call_once(self, mid, op, args, *, generation=None, timeout_seconds=None):
         row = self.store.get(mid)
         if not self.workspace_available(row["workspace"]):
             self.disconnect(mid)
@@ -528,7 +528,11 @@ class MappingManager:
             if not isinstance(handle, str) or not handle.startswith(session.generation + ":"):
                 raise OSError(errno.ESTALE, "mapping handle belongs to an old session")
             args = dict(args, handle=int(handle.split(":", 1)[1]))
-        result = session.call(op, args)
+        result = (
+            session.call(op, args)
+            if timeout_seconds is None
+            else session.call(op, args, timeout_seconds=timeout_seconds)
+        )
         if op in {"open", "create"}:
             result = session.generation + ":" + str(result)
         return result
@@ -635,13 +639,29 @@ class MappingManager:
             max_version=4,
         ).available
 
+    STALE_SESSION_PROBE_TIMEOUT_SECONDS = 2.0
+
     def accept(self, handler, row):
+        token = handler.headers["Authorization"][7:]
+        with self.lock:
+            row = self.store.authenticate(row["id"], token)
+            existing = self.sessions.get(row["id"])
+        if existing and not existing.closed:
+            # Probe liveness outside self.lock so a half-open TCP session does
+            # not block reconnects for idle_timeout_seconds while genuinely live
+            # duplicate clients are still rejected.
+            if existing.probe_alive(timeout=self.STALE_SESSION_PROBE_TIMEOUT_SECONDS):
+                raise ValueError("mapping already has an active provider")
+            existing.close()
         with self.lock:
             # Authentication may precede a concurrent rename or rotation.
-            row = self.store.authenticate(row["id"], handler.headers["Authorization"][7:])
+            row = self.store.authenticate(row["id"], token)
             self.prepare(row)
-            existing = self.sessions.get(row["id"])
-            if existing and not existing.closed:
+            current = self.sessions.get(row["id"])
+            if current is existing:
+                self._full_approvals.pop(row["id"], None)
+                self.sessions.pop(row["id"], None)
+            elif current and not current.closed:
                 raise ValueError("mapping already has an active provider")
             session = ProviderSession(
                 handler,

@@ -872,15 +872,19 @@ class FileTransferTests(unittest.TestCase):
             row, _ = mappings.store.create("project", "laptop", writable=True)
             fake_record = SimpleNamespace(can_write=True, allowed_paths=())
 
+            from openkapsel.execution.shell_execution import SHELL_CWD_STAT_TIMEOUT_SECONDS
             calls = []
-            def ok_call(mid, op, args, *, retry=True):
-                calls.append((mid, op, args, retry))
+            def ok_call(mid, op, args, *, retry=True, timeout_seconds=None):
+                calls.append((mid, op, args, retry, timeout_seconds))
                 return {"st_mode": _stat.S_IFDIR | 0o755}
 
             with patch.object(mappings, "call", side_effect=ok_call):
                 resolved = resolve_shell_cwd(scope, fake_record, "laptop/sub", mappings=mappings)
             self.assertEqual(scope / "laptop" / "sub", resolved)
-            self.assertEqual([(row["id"], "stat", {"path": "sub"}, False)], calls)
+            self.assertEqual(
+                [(row["id"], "stat", {"path": "sub"}, False, SHELL_CWD_STAT_TIMEOUT_SECONDS)],
+                calls,
+            )
 
             with patch.object(mappings, "call", side_effect=OSError(_errno.EHOSTDOWN, "mapping client is offline")):
                 with self.assertRaises(ApiError) as ctx:
@@ -904,3 +908,85 @@ class FileTransferTests(unittest.TestCase):
             for t in threads:
                 t.join(5)
         self.assertEqual(20, len(set(allocated)))
+
+    def test_accept_replaces_stale_session_and_rejects_live_session(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "project").mkdir()
+            mappings = MappingManager(root, root / "state")
+            row, secret = mappings.store.create("project", "laptop", writable=True)
+            handler = SimpleNamespace(headers={"Authorization": "Bearer " + secret})
+
+            class FakeSession:
+                def __init__(self, alive):
+                    self.closed = False
+                    self.alive = alive
+                    self.ran = False
+                    self.probed = False
+                def probe_alive(self, timeout=2.0):
+                    self.probed = True
+                    return self.alive
+                def close(self):
+                    self.closed = True
+                def run(self, on_seen):
+                    self.ran = True
+
+            # Case 1: genuinely live existing session -> reject duplicate
+            live = FakeSession(alive=True)
+            mappings.sessions[row["id"]] = live
+            with self.assertRaisesRegex(ValueError, "active provider"):
+                mappings.accept(handler, row)
+            self.assertTrue(live.probed)
+            self.assertFalse(live.closed)
+
+            # Case 2: stale / half-open existing session -> close and replace
+            stale = FakeSession(alive=False)
+            mappings.sessions[row["id"]] = stale
+            mappings._full_approvals[row["id"]] = (stale, time.monotonic() + 60)
+            replacement = FakeSession(alive=True)
+            with patch("openkapsel.mapping.mapping_manager.ProviderSession", return_value=replacement):
+                mappings.accept(handler, row)
+            self.assertTrue(stale.probed)
+            self.assertTrue(stale.closed)
+            self.assertTrue(replacement.ran)
+            self.assertNotIn(row["id"], mappings._full_approvals)
+
+    def test_provider_session_per_call_timeout_and_probe_timeout(self):
+        import errno as _errno
+        from openkapsel.mapping.mapping_transport import ProviderSession
+
+        class DummyWS:
+            def send(self, event):
+                return b"frame"
+
+        class DummySocket:
+            def sendall(self, data):
+                pass
+            def shutdown(self, how):
+                pass
+
+        session = ProviderSession.__new__(ProviderSession)
+        session.socket = DummySocket()
+        session.ws = DummyWS()
+        session.lock = threading.RLock()
+        session.pending = {}
+        session._pong_waiters = {}
+        session.slots = threading.BoundedSemaphore(4)
+        session.closed = False
+        session.ready = True
+        session.rpc_timeout_seconds = 90.0
+
+        start = time.monotonic()
+        with self.assertRaises(OSError) as ctx:
+            session.call("stat", {"path": "."}, timeout_seconds=0.15)
+        elapsed = time.monotonic() - start
+        self.assertEqual(_errno.ETIMEDOUT, ctx.exception.errno)
+        self.assertLess(elapsed, 2.0)
+
+        start = time.monotonic()
+        alive = session.probe_alive(timeout=0.15)
+        elapsed = time.monotonic() - start
+        self.assertFalse(alive)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual({}, session._pong_waiters)

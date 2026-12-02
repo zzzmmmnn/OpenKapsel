@@ -17,6 +17,8 @@ from openkapsel.auth.tokens import PathGrant, TokenRecord
 from openkapsel.auth.path_access import effective_path_access
 from openkapsel.workspace.workspace_layout import INTERNAL_DIRECTORY, ensure_workspace_layout
 
+SHELL_CWD_STAT_TIMEOUT_SECONDS = 5.0
+
 
 def full_shell_process_environment(scope_root: Path) -> dict[str, str]:
     environment = {
@@ -179,7 +181,13 @@ def resolve_shell_cwd(
         mount_root = mappings.mount_path(mapping_row)
         rel = abs_candidate.relative_to(mount_root).as_posix()
         try:
-            details = mappings.call(mapping_row["id"], "stat", {"path": rel}, retry=False)
+            details = mappings.call(
+                mapping_row["id"],
+                "stat",
+                {"path": rel},
+                retry=False,
+                timeout_seconds=SHELL_CWD_STAT_TIMEOUT_SECONDS,
+            )
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory") from None

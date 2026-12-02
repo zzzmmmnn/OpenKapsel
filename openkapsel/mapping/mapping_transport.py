@@ -72,6 +72,7 @@ class ProviderSession:
         self.ws = WSConnection(ConnectionType.SERVER)
         self.lock = threading.RLock()
         self.pending = {}
+        self._pong_waiters = {}
         self.slots = threading.BoundedSemaphore(32)
         self.closed = False
         self.generation = secrets.token_hex(12)
@@ -117,11 +118,39 @@ class ProviderSession:
                     request_sent=True,
                 ) from exc
 
-    def call(self, operation, arguments):
+    def probe_alive(self, timeout: float = 2.0) -> bool:
+        """Actively probe whether a seemingly open provider socket is still alive."""
+        from wsproto.events import Ping
+        payload = secrets.token_bytes(8)
+        waiter = threading.Event()
+        with self.lock:
+            if self.closed:
+                return False
+            self._pong_waiters[payload] = waiter
+            try:
+                frame = self.ws.send(Ping(payload=payload))
+                self.socket.sendall(frame)
+            except OSError:
+                self._pong_waiters.pop(payload, None)
+                self.close()
+                return False
+        try:
+            waiter.wait(timeout=max(0.1, float(timeout)))
+            return not self.closed and waiter.is_set()
+        finally:
+            with self.lock:
+                self._pong_waiters.pop(payload, None)
+
+    def call(self, operation, arguments, *, timeout_seconds: float | None = None):
         if not self.ready:
             raise MappingSessionDisconnected(errno.EHOSTDOWN, "mapping client handshake is not ready")
         if not self.slots.acquire(timeout=2):
             raise OSError(errno.EBUSY, "mapping request limit reached")
+        wait_timeout = (
+            self.rpc_timeout_seconds
+            if timeout_seconds is None
+            else max(0.1, min(float(timeout_seconds), self.rpc_timeout_seconds))
+        )
         rid = secrets.token_hex(12)
         answer = queue.Queue(maxsize=1)
         try:
@@ -131,7 +160,7 @@ class ProviderSession:
                 self.pending[rid] = answer
             self.send({"id": rid, "op": operation, "args": arguments})
             try:
-                result = answer.get(timeout=self.rpc_timeout_seconds)
+                result = answer.get(timeout=wait_timeout)
             except queue.Empty:
                 # A request deadline says nothing about transport liveness.
                 # Retire only this waiter in finally; late replies are ignored.
@@ -153,7 +182,7 @@ class ProviderSession:
             self.slots.release()
 
     def run(self, on_seen):
-        from wsproto.events import TextMessage, BytesMessage, CloseConnection, Ping
+        from wsproto.events import TextMessage, BytesMessage, CloseConnection, Ping, Pong
         fragments, length = [], 0
         hello_deadline = time.monotonic() + MAPPING_HELLO_TIMEOUT_SECONDS
         try:
@@ -174,6 +203,14 @@ class ProviderSession:
                         with self.lock:
                             self.socket.sendall(self.ws.send(event.response()))
                         self.last_seen = time.monotonic()
+                        if self.ready:
+                            on_seen()
+                    elif isinstance(event, Pong):
+                        self.last_seen = time.monotonic()
+                        with self.lock:
+                            waiter = self._pong_waiters.get(event.payload)
+                            if waiter is not None:
+                                waiter.set()
                         if self.ready:
                             on_seen()
                     elif isinstance(event, TextMessage):
@@ -244,6 +281,8 @@ class ProviderSession:
                             request_sent=True,
                         )
                     )
+            for pong_waiter in self._pong_waiters.values():
+                pong_waiter.set()
             try:
                 self.socket.shutdown(socket.SHUT_RDWR)
             except OSError:
