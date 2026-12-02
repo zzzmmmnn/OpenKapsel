@@ -3410,7 +3410,7 @@ class WorkspaceServerTests(unittest.TestCase):
         })
         file_families = files_result["result"]["structuredContent"]["capabilities"]["mcp"]["operation_families"]
         specs = file_families["file_transfer"]["operation_specs"]
-        self.assertEqual({"download", "read_binary", "read_large", "replace_large"}, set(specs))
+        self.assertEqual({"download", "read_binary", "read_large", "replace_large", "transfer_get", "transfer_control"}, set(specs))
         self.assertEqual(256 * 1024, specs["read_large"]["input_schema"]["properties"]["length"]["maximum"])
         approval = file_families["files"]["operation_specs"]["request_approval"]
         self.assertEqual(

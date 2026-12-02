@@ -180,25 +180,26 @@ def resolve_shell_cwd(
     if mapping_row is not None:
         mount_root = mappings.mount_path(mapping_row)
         rel = abs_candidate.relative_to(mount_root).as_posix()
-        try:
-            details = mappings.call(
-                mapping_row["id"],
-                "stat",
-                {"path": rel},
-                retry=False,
-                timeout_seconds=SHELL_CWD_STAT_TIMEOUT_SECONDS,
-            )
-        except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
-                raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory") from None
-            raise ApiError(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                "mapping_unavailable",
-                str(exc) or "mapping client is unavailable",
-                {"errno": exc.errno},
-            ) from None
-        if not isinstance(details, dict) or not stat.S_ISDIR(int(details.get("st_mode", 0))):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory")
+        if rel != ".":
+            try:
+                details = mappings.call(
+                    mapping_row["id"],
+                    "stat",
+                    {"path": rel},
+                    retry=False,
+                    timeout_seconds=SHELL_CWD_STAT_TIMEOUT_SECONDS,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory") from None
+                raise ApiError(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "mapping_unavailable",
+                    str(exc) or "mapping client is unavailable",
+                    {"errno": exc.errno},
+                ) from None
+            if not isinstance(details, dict) or not stat.S_ISDIR(int(details.get("st_mode", 0))):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "not_a_directory", "cwd is not a directory")
         resolved = abs_candidate
         policy = effective_path_access(
             resolved, scope_root, record.can_write, record.allowed_paths,

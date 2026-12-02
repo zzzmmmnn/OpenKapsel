@@ -529,9 +529,9 @@ class MappingManager:
                 raise OSError(errno.ESTALE, "mapping handle belongs to an old session")
             args = dict(args, handle=int(handle.split(":", 1)[1]))
         result = (
-            session.call(op, args)
-            if timeout_seconds is None
-            else session.call(op, args, timeout_seconds=timeout_seconds)
+            session.call(op, args, timeout_seconds=timeout_seconds)
+            if timeout_seconds is not None and isinstance(session, ProviderSession)
+            else session.call(op, args)
         )
         if op in {"open", "create"}:
             result = session.generation + ":" + str(result)
