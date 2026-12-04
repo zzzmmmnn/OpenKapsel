@@ -327,6 +327,68 @@ class OAuthHTTPTests(unittest.TestCase):
         status, _, raw = self.request("POST", self.mcp, json.dumps(message), {"Content-Type": "application/json", "Authorization": "Bearer " + token})
         return status, json.loads(raw)
 
+    def test_chunked_mcp_initialize_tools_and_keepalive(self):
+        token, _, _ = self.authorize()
+        headers = {"Authorization": "Bearer " + token["access_token"],
+                   "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        try:
+            for index, (method, params) in enumerate((
+                ("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                "clientInfo": {"name": "Chunked test", "version": "1"}}),
+                ("tools/list", {}),
+                ("ping", {}),
+            )):
+                body = json.dumps({"jsonrpc": "2.0", "id": index, "method": method, "params": params}).encode()
+                conn.request("POST", self.mcp, body=iter((body[:7], body[7:31], body[31:])),
+                             headers=headers, encode_chunked=True)
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(200, response.status, payload)
+                self.assertEqual(index, payload["id"])
+                self.assertIn("result", payload)
+                if method == "tools/list":
+                    self.assertTrue(payload["result"]["tools"])
+            # A regular Content-Length request must still work on this connection.
+            conn.request("POST", self.mcp, json.dumps({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+                         headers=headers)
+            response = conn.getresponse()
+            self.assertEqual(200, response.status)
+            self.assertEqual({}, json.loads(response.read())["result"])
+        finally:
+            conn.close()
+
+    def test_chunked_mcp_rejects_invalid_framing_and_limits(self):
+        token, _, _ = self.authorize()
+        headers = {"Authorization": "Bearer " + token["access_token"],
+                   "Content-Type": "application/json", "Transfer-Encoding": "chunked"}
+        for body, extra, expected, code in (
+            (b"0\r\n\r\n", {"Content-Length": "5"}, 400, "ambiguous_request_length"),
+            (b"0\r\n\r\n", {"Transfer-Encoding": "gzip, chunked"}, 501, "unsupported_transfer_encoding"),
+            (b"nothex\r\n", {}, 400, "invalid_chunked_body"),
+            (b"1\r\nX!!", {}, 400, "invalid_chunked_body"),
+            (b"0\r\nContent-Length: 10\r\n\r\n", {}, 400, "invalid_chunked_body"),
+            (f"{self.server.config.max_body_bytes + 1:x}\r\n".encode(),
+             {}, 413, "body_too_large"),
+        ):
+            with self.subTest(code=code):
+                status, response_headers, raw = self.request("POST", self.mcp, body, {**headers, **extra})
+                self.assertEqual(expected, status, raw)
+                self.assertEqual(code, json.loads(raw)["error"]["data"]["code"])
+                self.assertEqual("close", response_headers.get("Connection"))
+
+    def test_chunked_mcp_extensions_and_trailers(self):
+        token, _, _ = self.authorize()
+        body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+        wire = f"{len(body):x};foo=bar\r\n".encode() + body + b"\r\n0\r\nX-Test: ignored\r\n\r\n"
+        status, _, raw = self.request("POST", self.mcp, wire, {
+            "Authorization": "Bearer " + token["access_token"], "Content-Type": "application/json",
+            "Transfer-Encoding": "chunked",
+        })
+        self.assertEqual(200, status, raw)
+        self.assertEqual({}, json.loads(raw)["result"])
+
     def test_project_icon_is_advertised_by_oauth_and_mcp(self):
         icon = "https://example.test/kapsel/favicon.png"
         for path in (

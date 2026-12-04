@@ -60,7 +60,7 @@ class McpHandlersMixin:
                     "not_acceptable",
                     "MCP POST responses require Accept: application/json (normally alongside text/event-stream)",
                 )
-            message = self._read_json()
+            message = self._read_json(allow_chunked=True)
             if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
                 raise McpError(-32600, "Invalid Request")
             method = message["method"]

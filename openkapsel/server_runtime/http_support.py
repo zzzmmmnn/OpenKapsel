@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from http import HTTPStatus
 from pathlib import Path
@@ -256,7 +257,7 @@ class HttpSupportMixin:
             self._signed_envelope_body_reader = stream
         return stream
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, *, allow_chunked: bool = False) -> dict[str, Any]:
         if hasattr(self, "_file_approval_cached_body"):
             return self._file_approval_cached_body
         if hasattr(self, "_mcp_tool_arguments"):
@@ -268,10 +269,13 @@ class HttpSupportMixin:
             content_type = self.headers.get_content_type()
             if content_type != "application/json":
                 raise ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "content_type", "Content-Type must be application/json")
-            length = self._request_content_length(required=True)
-            if length > self.server.config.max_body_bytes:
-                raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "request body is too large")
-            raw = self.rfile.read(length)
+            if allow_chunked and self.headers.get_all("Transfer-Encoding", []):
+                raw = self._read_chunked_body(self.server.config.max_body_bytes)
+            else:
+                length = self._request_content_length(required=True)
+                if length > self.server.config.max_body_bytes:
+                    raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "request body is too large")
+                raw = self.rfile.read(length)
         try:
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -303,6 +307,107 @@ class HttpSupportMixin:
                 f"request body exceeds the {maximum}-byte limit",
             )
         return length
+
+
+    def _read_chunked_body(self, maximum: int) -> bytes:
+        """Decode bounded HTTP/1.1 chunked JSON without changing other body readers."""
+        def fail(status, code, message):
+            self.close_connection = True
+            raise ApiError(status, code, message)
+
+        def malformed():
+            fail(HTTPStatus.BAD_REQUEST, "invalid_chunked_body", "Invalid chunked request body")
+
+        if self.headers.get_all("Content-Length", []):
+            fail(HTTPStatus.BAD_REQUEST, "ambiguous_request_length",
+                 "Content-Length and Transfer-Encoding must not be combined")
+        encodings = self.headers.get_all("Transfer-Encoding", [])
+        if len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+            fail(HTTPStatus.NOT_IMPLEMENTED, "unsupported_transfer_encoding",
+                 "Only chunked Transfer-Encoding is supported for MCP JSON")
+        if self.request_version != "HTTP/1.1":
+            malformed()
+
+        # Bound both decoded bytes and the chunk framing overhead independently.
+        # Ignore extension and trailer values; they never become request headers.
+        deadline = time.monotonic() + self.server.config.http_socket_timeout_seconds
+        old_timeout = self.connection.gettimeout()
+        framing = 0
+        body = bytearray()
+        token = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+        quoted = rb'"(?:[\x09\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\x09\x20-\x7e\x80-\xff])*"'
+        extension = rb"[ \t]*;[ \t]*" + token + rb"(?:[ \t]*=[ \t]*(?:" + token + rb"|" + quoted + rb"))?"
+        chunk_line = re.compile(rb"([0-9A-Fa-f]{1,16})(?:" + extension + rb")*[ \t]*")
+        trailer_line = re.compile(rb"(" + token + rb"):[\x09\x20-\x7e\x80-\xff]*")
+
+        def refresh_timeout():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fail(HTTPStatus.REQUEST_TIMEOUT, "request_body_timeout", "Chunked request body timed out")
+            self.connection.settimeout(remaining if old_timeout is None else min(old_timeout, remaining))
+
+        def read_line():
+            nonlocal framing
+            line = bytearray()
+            # peek/read1 keeps the absolute deadline effective even if a peer
+            # trickles a chunk header one byte at a time.
+            while len(line) <= 8192:
+                refresh_timeout()
+                available = self.rfile.peek(1)
+                if not available:
+                    malformed()
+                limit = min(len(available), 8193 - len(line))
+                newline = available.find(b"\n", 0, limit)
+                take = newline + 1 if newline >= 0 else limit
+                line.extend(self.rfile.read1(take))
+                if newline >= 0:
+                    break
+            framing += len(line)
+            if framing > 65536:
+                fail(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "Chunk framing is too large")
+            if len(line) > 8192 or not line.endswith(b"\r\n"):
+                malformed()
+            return line[:-2]
+
+        def read_exact(size):
+            result = bytearray()
+            while len(result) < size:
+                refresh_timeout()
+                part = self.rfile.read1(min(size - len(result), 65536))
+                if not part:
+                    malformed()
+                result.extend(part)
+            return result
+
+        try:
+            while True:
+                match = chunk_line.fullmatch(read_line())
+                if match is None:
+                    malformed()
+                size = int(match.group(1), 16)
+                if size == 0:
+                    while True:
+                        line = read_line()
+                        if not line:
+                            return bytes(body)
+                        trailer = trailer_line.fullmatch(line)
+                        if trailer is None or trailer.group(1).lower() in {
+                            b"content-length", b"transfer-encoding", b"host",
+                            b"authorization", b"connection", b"trailer",
+                        }:
+                            malformed()
+                if size > maximum - len(body):
+                    fail(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "request body is too large")
+                body.extend(read_exact(size))
+                if read_exact(2) != b"\r\n":
+                    malformed()
+                framing += 2
+                if framing > 65536:
+                    fail(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "Chunk framing is too large")
+        except TimeoutError:
+            fail(HTTPStatus.REQUEST_TIMEOUT, "request_body_timeout", "Chunked request body timed out")
+        finally:
+            self.connection.settimeout(old_timeout)
 
 
     def _request_content_length(self, *, required: bool) -> int:
