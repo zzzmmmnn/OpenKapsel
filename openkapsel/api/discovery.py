@@ -1578,7 +1578,7 @@ class DiscoveryMixin:
                     self.token_record.sandbox_cpu_percent if control_authorized else None
                 ),
             },
-            "task_states": ["running", "finished"],
+            "task_states": ["running", "finished_output_unread", "finished", "unknown"],
             "errors": {
                 "format": {"error": {"code": "<stable_code>", "message": "<message>", "details": "<optional>"}, "timestamp": "<integer Unix seconds from server clock>"},
                 "timestamp": "always present on JSON HTTP API error responses; Unix epoch seconds from server, including expired or invalid signed requests and 200 response_mode=envelope errors. MCP JSON-RPC uses error.data.timestamp; MCP tool errors use error.timestamp.",
@@ -2158,7 +2158,7 @@ class DiscoveryMixin:
                         "target": "auto | server | client (default auto)",
                         "offset": 0,
                         "limit": 100,
-                        "status": "running or finished; omit for all",
+                        "status": "running, finished_output_unread, finished or unknown; omit for all",
                         **optional_read_context_query,
                     },
                 },

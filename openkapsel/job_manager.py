@@ -402,17 +402,29 @@ class Manager:
             "running": (None if job["supervision_lost"] and job["finished_at"] is None
                         else job["finished_at"] is None),
             "output_truncated": bool(job["truncated"]),
+            "output_unread": (job["finished_at"] is not None
+                              and job["collected_at"] is None
+                              and job["output_end"] > job["output_base"]),
         }
         return result
 
     def _prune(self, mid):
         # Once output is consumed, completed jobs may be discarded to reclaim
         # space; retain the newest four, and never remove a running job.
+        self.db.execute(
+            "UPDATE jobs SET collected_at=finished_at WHERE mapping_id=? AND kind='shell' "
+            "AND finished_at IS NOT NULL AND collected_at IS NULL AND detached=0 "
+            "AND output_end=output_base", (mid,))
         rows = self.db.execute(
             "SELECT id, collected_at FROM jobs WHERE mapping_id=? AND kind='shell' AND finished_at IS NOT NULL "
             "ORDER BY finished_at DESC", (mid,)
         ).fetchall()
         for index, (tid, collected) in enumerate(rows):
+            if collected is None:
+                job = self._row(mid, tid.rsplit(".", 1)[-1])
+                if job["output_end"] == job["output_base"]:
+                    collected = job["finished_at"]
+                    self.db.execute("UPDATE jobs SET collected_at=? WHERE id=?", (collected, tid))
             if collected is not None and (index >= 4 or time.time()-collected > 3600):
                 self.db.execute("DELETE FROM jobs WHERE id=?", (tid,))
                 (self.home / "output" / (tid + ".bin")).unlink(missing_ok=True)
@@ -846,7 +858,8 @@ class Manager:
                 return self._start(mid, args)
             job = self._row(mid, args.get("task_id"))
             if op == "task_get":
-                return dict(self._summary(job), **self._read(job, args.get("offset", 0)))
+                output = self._read(job, args.get("offset", 0))
+                return dict(self._summary(self._row(mid, args["task_id"])), **output)
             if op in {"task_interrupt", "task_kill"}:
                 if job["supervision_lost"]:
                     raise OSError("detached process is no longer managed; PID control is unsafe")

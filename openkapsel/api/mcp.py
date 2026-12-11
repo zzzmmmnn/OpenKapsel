@@ -1096,7 +1096,7 @@ ALL_TOOLS: tuple[dict[str, Any], ...] = (
     _tool(
         "task_list",
         "List shell tasks",
-        "List server token tasks and workspace client tasks without full output. target=auto includes both; unavailable_mappings reports clients whose tasks could not be queried.",
+        "List server token tasks and workspace client tasks without full output. Filter by finished_output_unread to find completed client tasks with unread output; finished means no retained unread output for clients reporting collection state. target=auto includes both; unavailable_mappings reports clients whose tasks could not be queried.",
         _object_schema(
             {
                 "offset": {**NONNEGATIVE, "default": 0},

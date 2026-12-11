@@ -217,6 +217,7 @@ class ClientTasks:
                                   next_offset=min(offset + 65536, len(task["output"])))
                     if task["finished_at"] is not None and offset <= len(task["output"]) and result["next_offset"] == len(task["output"]):
                         task["collected_at"] = task["collected_at"] or time.time()
+                result["output_unread"] = self._output_unread(task)
                 return result
             if op in {"task_interrupt", "task_kill"}:
                 self._signal(task, force=op == "task_kill")
@@ -562,6 +563,11 @@ class ClientTasks:
             self._signal(task, force=True)
 
     @staticmethod
+    def _output_unread(task):
+        return (task["finished_at"] is not None and task["collected_at"] is None
+                and (bool(task["output"]) or task.get("kind") == "rpc"))
+
+    @staticmethod
     def _public(task, *, include_result=True):
         kind = task.get("kind", "shell")
         exit_code = task["process"].poll() if kind == "shell" else task.get("exit_code")
@@ -578,6 +584,7 @@ class ClientTasks:
             "force_killed": task["force_killed"],
             "running": task["finished_at"] is None,
             "output_truncated": task["truncated"],
+            "output_unread": ClientTasks._output_unread(task),
         }
         if kind == "rpc":
             result.update(
@@ -637,6 +644,10 @@ class ClientTasks:
             ).start()
 
     def _prune(self):
+        for task in self.tasks.values():
+            if (task["finished_at"] is not None and task["collected_at"] is None
+                    and not self._output_unread(task)):
+                task["collected_at"] = task["finished_at"]
         finished = sorted((t for t in self.tasks.values() if t["collected_at"] is not None), key=lambda t: t["collected_at"], reverse=True)
         for index, task in enumerate(finished):
             if index >= 4 or time.time() - task["collected_at"] > 3600:

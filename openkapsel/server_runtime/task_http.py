@@ -177,13 +177,13 @@ class TaskHttpMixin:
         offset = self._query_int(query, "offset", 0, minimum=0)
         limit = self._query_int(query, "limit", 100, minimum=1, maximum=1000)
         status = self._query_one(query, "status", "").strip() or None
-        if status not in {None, "running", "finished"}:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_status", "status must be running or finished")
+        if status not in {None, "running", "finished", "finished_output_unread", "unknown"}:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_status", "status must be running, finished, finished_output_unread or unknown")
         target = self._query_one(query, "target", "auto")
         if target not in {"auto", "server", "client"}:
             raise ApiError(400, "invalid_target", "target must be auto, server, or client")
         tasks, unavailable = [], []
-        if target != "client":
+        if target != "client" and status not in {"finished_output_unread", "unknown"}:
             local_tasks, _ = self.server.tasks.list(self.token_record.token, 0, 100000, status)
             for task in local_tasks:
                 if task.get("kind") == "rpc":
@@ -330,7 +330,7 @@ class TaskHttpMixin:
                 or stderr["data"]
                 or stdout["gap"]
                 or stderr["gap"]
-                or task.status == "finished"
+                or task.status in {"finished", "finished_output_unread"}
                 or time.monotonic() >= deadline
             ):
                 break
@@ -342,7 +342,7 @@ class TaskHttpMixin:
             "stderr": stderr,
             "location": "client" if isinstance(task, RemoteTask) else "server",
             "output_combined": isinstance(task, RemoteTask),
-            "finished": task.status == "finished",
+            "finished": task.status in {"finished", "finished_output_unread"},
             "exit_code": task.exit_code,
             "interrupted": task.interrupted,
             "force_killed": task.force_killed,
@@ -412,7 +412,7 @@ class TaskHttpMixin:
                         {"task_id": task.id, "status": task.status, "stdout": stdout, "stderr": stderr},
                     )
                     last_heartbeat = time.monotonic()
-                if task.status == "finished" and (not isinstance(task, RemoteTask) or stdout_offset >= stdout["available_end"]):
+                if task.status in {"finished", "finished_output_unread"} and (not isinstance(task, RemoteTask) or stdout_offset >= stdout["available_end"]):
                     self._send_sse("done", task.summary())
                     return
                 now = time.monotonic()

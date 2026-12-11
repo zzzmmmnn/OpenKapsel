@@ -30,11 +30,18 @@ def client_task_id(mid, tid):
     return f"client.{mid}.{tid}"
 
 
+def client_status(result):
+    if result.get("supervision_lost") and result.get("finished_at") is None:
+        return "unknown"
+    if result["running"]:
+        return "running"
+    return "finished_output_unread" if result.get("output_unread") else "finished"
+
+
 def client_summary(mid, result):
     return dict(result, task_id=client_task_id(mid, result["task_id"]),
                 mapping_id=mid, location="client", output_combined=True,
-                status=("unknown" if result.get("supervision_lost") else
-                        "running" if result["running"] else "finished"))
+                status=client_status(result))
 
 
 class RemoteOutput:
@@ -78,9 +85,7 @@ class RemoteTask:
 
     @property
     def status(self):
-        if self.result.get("supervision_lost"):
-            return "unknown"
-        return "running" if self.result["running"] else "finished"
+        return client_status(self.result)
 
     @property
     def exit_code(self):

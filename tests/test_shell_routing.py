@@ -50,10 +50,47 @@ class UnifiedShellHTTPTests(unittest.TestCase):
         while time.monotonic() < deadline:
             status, result = self.api("/task/get/" + tid)
             self.assertEqual(200, status, result)
-            if result["status"] == "finished":
+            if result["status"] in {"finished", "finished_output_unread"}:
                 return result
             time.sleep(.02)
         self.fail("task did not finish")
+
+    def test_finished_output_unread_and_empty_output(self):
+        for timeout in (30, 180):
+            with self.subTest(timeout=timeout):
+                _, task = self.api("/shell/exec", {
+                    "command": "head -c 150000 /dev/zero",
+                    "cwd": "laptop", "timeout_seconds": timeout,
+                })
+                tid = task["task_id"]
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    _, listing = self.api("/task/list?target=client&status=finished_output_unread")
+                    if tid in {item["task_id"] for item in listing["tasks"]}:
+                        break
+                    time.sleep(.02)
+                else:
+                    self.fail("unread completed task missing")
+                _, page = self.api("/task/output/" + tid)
+                self.assertEqual("finished_output_unread", page["status"])
+                self.assertTrue(page["finished"])
+                while page["stdout"]["next_offset"] < page["stdout"]["available_end"]:
+                    _, page = self.api("/task/output/" + tid + "?stdout_offset=" +
+                                       str(page["stdout"]["next_offset"]))
+                self.assertEqual("finished", page["status"])
+                _, listing = self.api("/task/list?target=client&status=finished")
+                self.assertIn(tid, {item["task_id"] for item in listing["tasks"]})
+                _, empty = self.api("/shell/exec", {
+                    "command": "true", "cwd": "laptop", "timeout_seconds": timeout,
+                })
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    _, listing = self.api("/task/list?target=client&status=finished")
+                    if empty["task_id"] in {item["task_id"] for item in listing["tasks"]}:
+                        break
+                    time.sleep(.02)
+                else:
+                    self.fail("empty completed task not directly finished")
 
     def test_auto_and_explicit_placement_and_listing(self):
         (self.export / "nested").mkdir()

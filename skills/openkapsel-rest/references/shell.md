@@ -119,7 +119,7 @@ The command runs asynchronously. Omitted or null `timeout_seconds` uses 120 seco
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/task/list?offset=0&limit=100&status=running` | List this token's running/finished tasks; omit `status` for all |
+| `GET` | `/task/list?offset=0&limit=100&status=running` | List this token's tasks; filter by `running`, `finished_output_unread`, `finished` or `unknown`; omit `status` for all |
 | `GET` | `/task/get/<task_id>` | Current state and exit metadata |
 | `GET` | `/task/output/<task_id>` | Incremental stdout/stderr by byte cursor |
 | `GET` | `/task/stream/<task_id>` | Bounded SSE output until `done` or `reconnect` |
@@ -218,3 +218,5 @@ bypass disabled client Shell execution, but a writable Mapping and remaining
 permissions are still required. Grants expire on revocation, password reset,
 or Server restart. Expiry does not terminate an already started job.
 OAuth sign-in does not grant unsandboxed Shell access.
+
+Client tasks reporting collection state use `finished_output_unread` when execution has ended but output (or an RPC result) remains unread. Read output through its final offset to release retained results. Tasks with no output or structured result go directly to `finished`. The output endpoint's `finished` boolean indicates execution has ended, not necessarily that all output was read.
