@@ -75,7 +75,11 @@ class RemoteFile(io.RawIOBase):
             if not stat.S_ISREG(self.stat().st_mode):
                 raise OSError(errno.EINVAL, "not a regular file")
         except BaseException:
-            self.close()
+            # Never replace the original open/stat failure with a cleanup error.
+            try:
+                self.close()
+            except Exception:
+                pass
             raise
 
     def stat(self):
@@ -155,7 +159,16 @@ class RemoteFile(io.RawIOBase):
             return
         try:
             if not self._remote_closed and self.handle is not None:
-                self.files.call(self.row, "close", {"handle": self.handle})
+                try:
+                    self.files.call(self.row, "close", {"handle": self.handle})
+                except OSError as exc:
+                    # A handle belongs to its original provider generation.
+                    # Once that generation is lost, it cannot be closed remotely.
+                    if exc.errno not in {
+                        errno.ESTALE, errno.EHOSTDOWN, errno.ENOTCONN,
+                        errno.ECONNRESET, errno.EPIPE,
+                    }:
+                        raise
         finally:
             self._remote_closed = True
             super().close()

@@ -81,6 +81,7 @@ class ProviderSession:
         self.client_version = None
         self.client_fingerprint = None
         self.last_seen = time.monotonic()
+        self.end_reason = "not_started"
         self.rpc_timeout_seconds = float(rpc_timeout_seconds)
         self.idle_timeout_seconds = float(idle_timeout_seconds)
         if not 1 <= self.rpc_timeout_seconds <= 600:
@@ -183,6 +184,7 @@ class ProviderSession:
 
     def run(self, on_seen):
         from wsproto.events import TextMessage, BytesMessage, CloseConnection, Ping, Pong
+        self.end_reason = "server_closed"
         fragments, length = [], 0
         hello_deadline = time.monotonic() + MAPPING_HELLO_TIMEOUT_SECONDS
         try:
@@ -192,8 +194,16 @@ class ProviderSession:
                     if remaining <= 0:
                         raise TimeoutError("mapping client hello timed out")
                     self.socket.settimeout(remaining)
-                data = self.socket.recv(65536)
+                try:
+                    data = self.socket.recv(65536)
+                except TimeoutError:
+                    self.end_reason = "receive_timeout"
+                    raise
+                except OSError as exc:
+                    self.end_reason = "socket_" + type(exc).__name__
+                    raise
                 if not data:
+                    self.end_reason = "tcp_eof"
                     break
                 with self.lock:
                     self.ws.receive_data(data)
@@ -262,7 +272,13 @@ class ProviderSession:
                                     waiter = self.pending.get(value.get("id"))
                                     if waiter is not None and waiter.empty():
                                         waiter.put_nowait(value)
-                    elif isinstance(event, (CloseConnection, BytesMessage)):
+                    elif isinstance(event, CloseConnection):
+                        # Only the protocol close code is logged, never a peer
+                        # supplied reason string that could contain private data.
+                        self.end_reason = "websocket_close_" + str(int(event.code))
+                        return
+                    elif isinstance(event, BytesMessage):
+                        self.end_reason = "unexpected_binary_message"
                         return
         finally:
             self.close()

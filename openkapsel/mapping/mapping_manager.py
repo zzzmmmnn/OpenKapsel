@@ -652,6 +652,10 @@ class MappingManager:
             # duplicate clients are still rejected.
             if existing.probe_alive(timeout=self.STALE_SESSION_PROBE_TIMEOUT_SECONDS):
                 raise ValueError("mapping already has an active provider")
+            LOG.info(
+                "Mapping provider stale session replaced mid=%s old_generation=%s",
+                row["id"], getattr(existing, "generation", "unknown"),
+            )
             existing.close()
         with self.lock:
             # Authentication may precede a concurrent rename or rotation.
@@ -669,6 +673,11 @@ class MappingManager:
                 idle_timeout_seconds=self.provider_idle_timeout_seconds,
             )
             self.sessions[row["id"]] = session
+        LOG.info(
+            "Mapping provider session opened mid=%s generation=%s",
+            row["id"], getattr(session, "generation", "unknown"),
+        )
+        end_reason = "session_returned"
         try:
             def seen():
                 if not self.workspace_available(row["workspace"]):
@@ -676,9 +685,18 @@ class MappingManager:
                 else:
                     self.store.seen(row["id"])
             session.run(seen)
-        except (OSError, ValueError):
-            pass
+            end_reason = getattr(session, "end_reason", end_reason)
+        except (OSError, ValueError) as exc:
+            end_reason = getattr(session, "end_reason", type(exc).__name__)
+            LOG.info(
+                "Mapping provider session ended with transport exception mid=%s generation=%s type=%s errno=%s",
+                row["id"], getattr(session, "generation", "unknown"), type(exc).__name__, getattr(exc, "errno", None),
+            )
         finally:
+            LOG.info(
+                "Mapping provider session closed mid=%s generation=%s reason=%s ready=%s",
+                row["id"], getattr(session, "generation", "unknown"), end_reason, getattr(session, "ready", False),
+            )
             session.close()
             with self.lock:
                 if self.sessions.get(row["id"]) is session:
@@ -763,6 +781,10 @@ class MappingManager:
             self._full_approvals.pop(mid, None)
             session = self.sessions.pop(mid, None)
         if session:
+            LOG.info(
+                "Mapping provider explicitly disconnected mid=%s generation=%s",
+                mid, getattr(session, "generation", "unknown"),
+            )
             session.close()
 
     def relocate(self, mid, workspace, name):

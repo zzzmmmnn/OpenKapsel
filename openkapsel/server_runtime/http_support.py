@@ -595,7 +595,9 @@ class HttpSupportMixin:
 
     def log_message(self, fmt: str, *args: Any) -> None:
         message = fmt % args
-        request_path = self.path.split("?", 1)[0]
+        # A socket can time out before BaseHTTPRequestHandler sets path.
+        path = getattr(self, "path", "")
+        request_path = path.split("?", 1)[0]
         # Browser bearer URLs must never enter verbose access/error logs.
         # Password-setup links authorize replacing a Workspace password and
         # therefore need the same protection as capability approval tickets.
@@ -603,16 +605,16 @@ class HttpSupportMixin:
                               "/admin/password-setup/", "/password-setup/"):
             if approval_path in request_path:
                 message = message.replace(
-                    self.path,
+                    path,
                     request_path.split(approval_path, 1)[0] + approval_path + "[redacted]",
                 )
                 break
-        if "/oauth/" in self.path or getattr(self, "_redact_request_query", False):
-            message = message.replace(self.path, request_path)
+        if "/oauth/" in path or getattr(self, "_redact_request_query", False):
+            message = message.replace(path, request_path)
         if request_path.startswith("/.well-known/") or (
             request_path.startswith(self.server.config.url_base_path + "/oauth/")
             and request_path.endswith(("/resource", "/oauth-authorization-server"))
         ):
-            OAUTH_DISCOVERY_LOGGER.info("%s - %s", self.address_string(), message.replace(self.path, request_path))
+            OAUTH_DISCOVERY_LOGGER.info("%s - %s", self.address_string(), message.replace(path, request_path))
             return
         LOGGER.info("%s - %s", self.address_string(), message)

@@ -524,6 +524,8 @@ def run_once(config, stop=None, *, runtime=None, reload_state=None, on_ready=Non
     sock = None
     stopped = threading.Event()
     session = None
+    connected_at = None
+    disconnect_reason = "run_finished"
     try:
         transport_timeout = float(config.get("transport_timeout_seconds", 60))
         sock = websocket.create_connection(
@@ -561,12 +563,15 @@ def run_once(config, stop=None, *, runtime=None, reload_state=None, on_ready=Non
         runtime.pending_reload = False
         if reload_state is not None:
             reload_state.mark_ready(server_fingerprint)
-        LOG.info("Mapping provider connected and READY")
+        connected_at = time.monotonic()
+        LOG.info("Mapping provider connected and READY (heartbeat_interval=%ss, receive_timeout=%ss)",
+                 HEARTBEAT_SECONDS, transport_timeout)
         def heartbeat():
             try:
                 while not stopped.wait(HEARTBEAT_SECONDS):
                     _periodic_reload_check(config, runtime, reload_state, minimum_version)
                     if runtime.pending_reload and not runtime.has_active_tasks():
+                        LOG.info("Mapping heartbeat stopping for pending source reload")
                         break
                     sock.ping("keepalive")
             except websocket.WebSocketConnectionClosedException:
@@ -601,10 +606,12 @@ def run_once(config, stop=None, *, runtime=None, reload_state=None, on_ready=Non
             try:
                 data = sock.recv()
             except websocket.WebSocketTimeoutException:
-                LOG.info("Mapping provider receive timed out")
+                disconnect_reason = "receive_timeout"
+                LOG.warning("Mapping provider receive timed out after %ss", transport_timeout)
                 break
             if not data:
-                LOG.info("Mapping provider disconnected")
+                disconnect_reason = "peer_closed"
+                LOG.info("Mapping provider disconnected (EOF / close frame)")
                 break
             if len(data) > MAX_MESSAGE:
                 raise ValueError("mapping request exceeds limit")
@@ -614,8 +621,14 @@ def run_once(config, stop=None, *, runtime=None, reload_state=None, on_ready=Non
             session.submit(request)
 
     except websocket.WebSocketConnectionClosedException:
-        LOG.info("Mapping provider disconnected")
+        disconnect_reason = "websocket_closed_exception"
+        LOG.warning("Mapping provider WebSocket closed during receive")
     finally:
+        LOG.info(
+            "Mapping provider session ending reason=%s connected_seconds=%.1f pending_reload=%s active_tasks=%s",
+            disconnect_reason, time.monotonic() - connected_at if connected_at is not None else 0.0,
+            runtime.pending_reload, runtime.has_active_tasks(),
+        )
         stopped.set()
         if session is not None:
             session.close()
