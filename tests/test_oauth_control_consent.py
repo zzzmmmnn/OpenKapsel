@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import html
 import json
 import re
 import time
@@ -23,13 +24,14 @@ class ControlConsentHTTPTests(unittest.TestCase):
     rpc = test_oauth.OAuthHTTPTests.rpc
     authorize = test_oauth.OAuthHTTPTests.authorize
 
-    def pending(self, *, cookie=None, client_name="Test client"):
-        metadata = {"redirect_uris": ["https://client.test/callback"], "token_endpoint_auth_method": "none", "client_name": client_name}
+    def pending(self, *, cookie=None, client_name="Test client",
+                redirect_uri="https://client.test/callback"):
+        metadata = {"redirect_uris": [redirect_uri], "token_endpoint_auth_method": "none", "client_name": client_name}
         status, _, raw = self.request("POST", self.prefix + "/register", json.dumps(metadata), {"Content-Type": "application/json"})
         self.assertEqual(201, status, raw)
         client = json.loads(raw)
         verifier = "z" * 64
-        params = {"client_id": client["client_id"], "response_type": "code", "redirect_uri": metadata["redirect_uris"][0], "code_challenge": challenge(verifier), "code_challenge_method": "S256", "resource": self.resource, "state": "return-state"}
+        params = {"client_id": client["client_id"], "response_type": "code", "redirect_uri": redirect_uri, "code_challenge": challenge(verifier), "code_challenge_method": "S256", "resource": self.resource, "state": "return-state"}
         status, headers, raw = self.request("GET", self.prefix + "/authorize?" + urlencode(params))
         self.assertEqual(303, status, raw)
         location = headers["Location"]
@@ -50,6 +52,85 @@ class ControlConsentHTTPTests(unittest.TestCase):
     def assert_pending(self, pending):
         self.assertEqual(pending["rid"], self.server.oauth.request(pending["rid"])["id"])
         self.assertIsNone(self.server.oauth.get(self.cid)["client_id"])
+
+    def _fresh_oauth_connection(self):
+        connection = self.server.oauth.create(self.record.app_id, "project", "Gemini test")
+        self.cid = connection["id"]
+        self.prefix = "/kapsel/oauth/" + self.cid
+        self.mcp = "/kapsel/connect/" + self.cid + "/mcp"
+        self.resource = "https://example.test" + self.mcp
+
+    def test_gemini_relay_uses_non_form_navigation_for_chromium(self):
+        for host in ("oauth-redirect.googleusercontent.com",
+                     "oauth-redirect-test.googleusercontent.com",
+                     "oauth-redirect-sandbox.googleusercontent.com"):
+            for prefix in ("/r/", "/a/"):
+                with self.subTest(host=host, prefix=prefix):
+                    # Each registered callback is an exact OAuth client URI.
+                    callback = f"https://{host}{prefix}user_bound_custom-mcp-fixture"
+                    self._fresh_oauth_connection()
+                    pending = self.pending(redirect_uri=callback)
+                    status, headers, page = self.submit(pending)
+                    self.assertEqual(200, status, page)
+                    self.assertNotIn("Location", headers)
+                    self.assertEqual("no-referrer", headers["Referrer-Policy"])
+                    self.assertEqual("no-store", headers["Cache-Control"])
+                    self.assertIn("script-src 'none'", headers["Content-Security-Policy"])
+                    self.assertIn("form-action 'self'", headers["Content-Security-Policy"])
+                    self.assertNotIn("script-src 'unsafe-inline'", headers["Content-Security-Policy"])
+                    self.assertIn(b'<meta http-equiv="refresh" content="0;url=', page)
+                    body = html.unescape(page.decode())
+                    match = re.search(r'<meta http-equiv="refresh" content="0;url=([^"]+)">', body)
+                    self.assertIsNotNone(match)
+                    target = match.group(1)
+                    self.assertEqual(callback, target.split("?", 1)[0])
+                    self.assertIn("code", parse_qs(urlsplit(target).query))
+                    self.assertEqual(["return-state"], parse_qs(urlsplit(target).query)["state"])
+                    self.assertIn('href="' + target + '"', body)
+                    self.assertNotIn(self.record.control_token, body)
+                    # Authorization code remains valid after the HTML navigation.
+                    token_status, _, token_body = self.form(self.prefix + "/token", {
+                        "grant_type": "authorization_code",
+                        "client_id": pending["client"]["client_id"],
+                        "code": parse_qs(urlsplit(target).query)["code"][0],
+                        "redirect_uri": callback,
+                        "code_verifier": pending["verifier"],
+                        "resource": self.resource,
+                    })
+                    self.assertEqual(200, token_status, token_body)
+
+    def test_gemini_password_and_cancel_paths_use_navigation_page(self):
+        password = "fixture-password-64821"
+        self.server.capability_grants.set_password(self.record.app_id, password)
+        callback = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-fixture"
+        approved = self.pending(redirect_uri=callback)
+        self.assertIn(b'name="workspace_password"', approved["page"])
+        status, headers, page = self.submit(
+            approved, values={"control_token": "", "workspace_password": password})
+        self.assertEqual(200, status, page)
+        self.assertIn(b'<meta http-equiv="refresh"', page)
+        self.assertNotIn(password.encode(), page)
+        self._fresh_oauth_connection()
+        denied = self.pending(redirect_uri=callback)
+        status, headers, page = self.submit(
+            denied, values={"decision": "deny", "control_token": ""})
+        self.assertEqual(200, status, page)
+        target = html.unescape(re.search(
+            r'<meta http-equiv="refresh" content="0;url=([^"]+)">',
+            page.decode()).group(1))
+        self.assertEqual(["access_denied"], parse_qs(urlsplit(target).query)["error"])
+        self.assertNotIn("code", parse_qs(urlsplit(target).query))
+
+    def test_non_gemini_callback_remains_standard_303(self):
+        for callback in ("https://client.test/callback",
+                         "https://oauth-redirect.googleusercontent.com/other/callback"):
+            with self.subTest(callback=callback):
+                self._fresh_oauth_connection()
+                pending = self.pending(redirect_uri=callback)
+                status, headers, body = self.submit(pending)
+                self.assertEqual(303, status, body)
+                self.assertEqual(callback, headers["Location"].split("?", 1)[0])
+                self.assertEqual(b"", body)
 
     def test_consent_rate_limit_cannot_rotate_bucket_with_forwarded_for(self):
         pending = self.pending()

@@ -1,6 +1,7 @@
 """Dedicated control-token consent endpoints, never administrator login."""
 from __future__ import annotations
 
+import html
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -30,6 +31,47 @@ class OAuthConsentMixin:
                         password_enabled=password_enabled),
                         headers=headers, script_src="'none'",
                         form_action=f"'self' {callback.scheme}://{callback.netloc}")
+
+    def _consent_complete(self, redirect_uri: str, query: dict[str, str]) -> None:
+        """Finish OAuth without Chromium form-action blocking Gemini's relay.
+
+        Google's callback can itself redirect to another Google origin.
+        Chromium checks all redirects of a form POST against the consent
+        document's form-action CSP, unlike Firefox. Only the registered
+        Gemini relay receives a navigation page; all other OAuth clients
+        retain the standard 303 response.
+        """
+        target = redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(query)
+        callback = urlsplit(redirect_uri)
+        if (callback.scheme == "https"
+                and callback.hostname in {
+                    "oauth-redirect.googleusercontent.com",
+                    "oauth-redirect-test.googleusercontent.com",
+                    "oauth-redirect-sandbox.googleusercontent.com",
+                }
+                and callback.port in (None, 443)
+                and (callback.path.startswith("/r/user_bound_custom-mcp-")
+                     or callback.path.startswith("/a/user_bound_custom-mcp-"))):
+            # No JS, workspace credentials, external assets or relaxed CSP.
+            # The meta refresh initiates a *new navigation* rather than a
+            # redirect chain owned by the credential-bearing form POST.
+            escaped = html.escape(target, quote=True)
+            page = (
+                '<!doctype html><html lang="en"><head>'
+                '<meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<meta http-equiv="refresh" content="0;url=' + escaped + '">'
+                '<title>Returning to Gemini - OpenKapsel</title>'
+                '</head><body><main><p>Authorization complete. '
+                'Returning to Gemini.</p><p>'
+                '<a rel="noreferrer" href="' + escaped + '">'
+                'Continue to Gemini</a></p></main></body></html>'
+            )
+            self._send_html(200, page,
+                            headers={"Referrer-Policy": "no-referrer"},
+                            script_src="'none'")
+            return
+        self._redirect(target)
 
     def _consent_check_origin(self):
         expected = urlsplit(self.server.config.public_base_url or self._public_base_url())
@@ -128,7 +170,7 @@ class OAuthConsentMixin:
                     query = {"code": code}
                     if "state" in params:
                         query["state"] = params["state"]
-                    self._redirect(params["redirect_uri"] + ("&" if "?" in params["redirect_uri"] else "?") + urlencode(query))
+                    self._consent_complete(params["redirect_uri"], query)
                     return
                 supplied = form.get("control_token", "").strip()
                 if not supplied or len(supplied) > 1024 or not supplied.isascii() or any(ord(c) < 32 or ord(c) > 126 for c in supplied):
@@ -146,7 +188,7 @@ class OAuthConsentMixin:
             uri = params["redirect_uri"]
             # 303 changes POST to GET. Never forward the control-token form to
             # the client with 307/308, and never put its values in the redirect.
-            self._redirect(uri + ("&" if "?" in uri else "?") + urlencode(query))
+            self._consent_complete(uri, query)
         except (OAuthError, ApiError) as exc:
             if request is not None and record is not None:
                 self._consent_send_page(request, record, status=int(exc.status), error=str(exc) if isinstance(exc, OAuthError) else exc.message)
