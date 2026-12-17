@@ -35,8 +35,8 @@ class SharedClientTasks:
     def capabilities(self):
         result = self.legacy.capabilities()
         result.update(
-            manager_max_tasks=16,
-            manager_max_per_mapping=4,
+            manager_max_tasks=128,
+            manager_max_per_mapping=self.legacy.max_jobs,
             job_manager=True,
             reconnect_persistence=True,
             restart_persistence=True,
@@ -228,6 +228,9 @@ class SharedClientTasks:
             prepared["detached"] = True
         else:
             prepared["timeout_seconds"] = float(timeout)
+        # Client policy overrides caller arguments; Manager also enforces
+        # an independent global limit.
+        prepared["max_jobs"] = legacy.max_jobs
         if native_sandbox is not None:
             prepared["sandbox"] = json.dumps(
                 native_sandbox, separators=(",", ":"), ensure_ascii=False,

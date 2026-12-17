@@ -36,8 +36,8 @@ from openkapsel.podman_identifiers import is_mapping_job_container
 MAPPING_RE = re.compile(r"[A-Za-z0-9_-]{24}\Z")
 JOB_RE = re.compile(r"&[A-Za-z0-9]{4}&\Z")
 CHARS = string.ascii_letters + string.digits
-MAX_RUNNING = 16
-MAX_PER_MAPPING = 4
+MAX_RUNNING = 128
+DEFAULT_MAX_PER_MAPPING = 8
 DEFAULT_TIMEOUT = 120
 MAX_OUTPUT = 64 * 1024 * 1024
 PROTOCOL = 2
@@ -590,11 +590,14 @@ class Manager:
         name = args.get("container")
         if name is not None and not is_mapping_job_container(name, mid, public_id):
             raise ValueError("invalid or non-owned Podman container name")
+        mapping_limit = args.get("max_jobs", DEFAULT_MAX_PER_MAPPING)
+        if type(mapping_limit) is not int or not 1 <= mapping_limit <= MAX_RUNNING:
+            raise ValueError("max_jobs must be an integer between 1 and 128")
         if self.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='shell' AND finished_at IS NULL AND detached=0").fetchone()[0] >= MAX_RUNNING:
-            raise BlockingIOError("Job Manager is at its global limit of 16")
+            raise BlockingIOError(f"Job Manager is at its global limit of {MAX_RUNNING}")
         if self.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='shell' AND finished_at IS NULL AND detached=0 AND mapping_id=?",
-                           (mid,)).fetchone()[0] >= MAX_PER_MAPPING:
-            raise BlockingIOError("mapping has reached its limit of 4 jobs")
+                           (mid,)).fetchone()[0] >= mapping_limit:
+            raise BlockingIOError(f"mapping has reached its limit of {mapping_limit} jobs")
         if args.get("kind", "shell") != "shell" or "rpc_payload" in args:
             raise ValueError("Job Manager supports only asynchronous Shell jobs")
         argv = args.get("argv")
@@ -621,8 +624,8 @@ class Manager:
             active = [tid for tid, proc in self.processes.items()
                       if proc.poll() is None and tid in self.detached]
             if len(active) >= MAX_RUNNING or sum(
-                    tid.startswith(mid + ".") for tid in active) >= MAX_PER_MAPPING:
-                raise BlockingIOError("detached process limit reached")
+                    tid.startswith(mid + ".") for tid in active) >= mapping_limit:
+                raise BlockingIOError(f"detached process limit reached (global {MAX_RUNNING}, mapping {mapping_limit})")
         interactive = args.get("interactive", False)
         if type(interactive) is not bool:
             raise ValueError("invalid interactive flag")

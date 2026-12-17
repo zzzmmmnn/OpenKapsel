@@ -262,7 +262,7 @@ def _create_resources(config, *, protected_paths=()):
             LOG.warning("Local filename index unavailable; recursive search will be used: %s", exc)
             files.filename_index = None
     limits = config.get("limits", {})
-    if not isinstance(limits, dict) or set(limits) - {"max_tasks", "max_seconds", "memory_mb", "processes", "cpus"}:
+    if not isinstance(limits, dict) or set(limits) - {"max_tasks", "max_seconds", "memory_mb", "processes", "cpus", "max_jobs"}:
         raise ValueError("invalid client limits")
     from openkapsel.client_runtime.job_sandbox_config import make_job_sandbox
     job_sandbox = make_job_sandbox(config, files, protected_paths=protected_paths)

@@ -12,6 +12,29 @@ from openkapsel.client_runtime.client_files import ClientFiles
 from openkapsel.client_runtime.client_tasks import ClientTasks
 
 
+class ClientConcurrencyLimitsTests(unittest.TestCase):
+    def test_client_defaults_and_configured_upper_bounds(self):
+        from openkapsel.client_runtime.client_files import ClientFiles
+        from openkapsel.client_runtime.client_tasks import ClientTasks
+        with tempfile.TemporaryDirectory() as root:
+            files = ClientFiles(root, writable=True)
+            try:
+                defaults = ClientTasks(files)
+                self.assertEqual((4, 8), (defaults.max_tasks, defaults.max_jobs))
+                self.assertEqual((4, 8), (defaults.capabilities()["max_tasks"],
+                                          defaults.capabilities()["max_jobs"]))
+                updated = ClientTasks(files, max_tasks=64, max_jobs=128)
+                self.assertEqual((64, 128), (updated.max_tasks, updated.max_jobs))
+                for invalid in (0, -1, 65, True):
+                    with self.subTest(max_tasks=invalid), self.assertRaises(ValueError):
+                        ClientTasks(files, max_tasks=invalid)
+                for invalid in (0, -1, 129, True, 8.5):
+                    with self.subTest(max_jobs=invalid), self.assertRaises(ValueError):
+                        ClientTasks(files, max_jobs=invalid)
+            finally:
+                files.close()
+
+
 class ClientCommandTests(unittest.TestCase):
     def test_disabled_client_accepts_only_explicit_unsandboxed_short_and_long_shell(self):
         from openkapsel.client_runtime.shared_job_tasks import SharedClientTasks

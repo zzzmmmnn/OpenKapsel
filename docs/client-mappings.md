@@ -231,7 +231,7 @@ For `write=false`, read permission is sufficient and no Plan Context is
 required. For `write=true`, the caller needs the control credential, token write
 permission, and `plan_id`, `taskname`, and `message`; mapped writes additionally
 require that mapping to be enabled with `writable=true`. Task operations accept
-optional `timeout_seconds` with the pre-existing RPC task validation and Client-local `max_seconds` policy. Shell alone defaults to 120 seconds on both Server and Mapping Client; explicitly specified positive finite Shell timeouts have no upper bound (e.g. `1e9`). Mapping Shell with `timeout_seconds` omitted/null or at most 120 seconds runs in the Client (in-memory output, Client process lifetime). Only Mapping Shell with an explicit timeout **greater than 120 seconds** uses Job Manager (16 global/4 per Mapping); RPC tasks keep their Client/Server task engines, lifecycle, limits, and original IDs. Client-configured third-party RPC plugins execute in the Client process, not the Manager, and remain trusted local code; only registered server RPC families execute against the server workspace.
+optional `timeout_seconds` with the pre-existing RPC task validation and Client-local `max_seconds` policy. Shell alone defaults to 120 seconds on both Server and Mapping Client; explicitly specified positive finite Shell timeouts have no upper bound (e.g. `1e9`). Mapping Shell with `timeout_seconds` omitted/null or at most 120 seconds runs in the Client (in-memory output, Client process lifetime). Only Mapping Shell with an explicit timeout **greater than 120 seconds** uses Job Manager (128 global/8 per Mapping by default); RPC tasks keep their Client/Server task engines, lifecycle, limits, and original IDs. Client-configured third-party RPC plugins execute in the Client process, not the Manager, and remain trusted local code; only registered server RPC families execute against the server workspace.
 
 The file family currently uses version `3` and advertises its supported
 operations. The server automatically sends one complete file operation over the
@@ -446,7 +446,7 @@ This is an application-level command allowlist, **not** an OS sandbox.
 
 Linux/macOS retain their configured Sandbox backends.
 
-Execution requires server caller Shell/write permissions, a writable mapping with client execution enabled, and client-local `allow_exec: true`. `job_sandbox` alone determines Client sandbox activation: when present, Linux/macOS use their native Job Manager sandbox, and Windows uses guarded commands/approval without OS sandboxing; when absent, all three platforms execute natively as the Client OS user without temporary Shell approval. No Podman installation is required for Client Shell. Mapping Shell defaults to 120 seconds. Without `job_sandbox`, jobs at or below 120 seconds run directly in ClientRuntime; longer jobs use the shared Job Manager. With `job_sandbox`, **all** Linux/macOS Shell jobs run in Manager, with a limit of 16 total and 4 per Mapping ID. Explicit finite positive Shell timeouts have no upper bound. `limits.max_seconds` limits asynchronous RPC tasks, not Shell jobs.
+Execution requires server caller Shell/write permissions, a writable mapping with client execution enabled, and client-local `allow_exec: true`. `job_sandbox` alone determines Client sandbox activation: when present, Linux/macOS use their native Job Manager sandbox, and Windows uses guarded commands/approval without OS sandboxing; when absent, all three platforms execute natively as the Client OS user without temporary Shell approval. No Podman installation is required for Client Shell. Mapping Shell defaults to 120 seconds. Without `job_sandbox`, jobs at or below 120 seconds run directly in ClientRuntime; longer jobs use the shared Job Manager. With `job_sandbox`, **all** Linux/macOS Shell jobs run in Manager, with a limit of 128 total and 8 per Mapping by default ID. Explicit finite positive Shell timeouts have no upper bound. `limits.max_seconds` limits asynchronous RPC tasks, not Shell jobs.
 
 To run unrestricted native Shell tasks on Linux/macOS/Windows, omit `job_sandbox` entirely.
 Client-local `allow_exec: true` and `writable: true` are required; with
@@ -474,7 +474,7 @@ Long Mapping Shell jobs (explicit timeout >120 seconds) run in one **per-OS-user
 
 The Client URL's final 24-character `mapping_id` is the **partition key** for all Jobs. The Client obtains it once from its fixed Mapping URL; Server callers cannot supply or override it through Job operation arguments. The Manager uses only `(mapping_id, job_id)` to select records and spool files, without any Mapping Token, credential hash, initial owner registration, or token rotation. Public `&a1B2&` IDs are scoped to one Mapping, so separate Mappings may have identical Job IDs without mixing their records. Changing a Client's Server Mapping Token does not affect existing Manager Jobs. IPC peers possessing the private Manager authentication key are trusted across Mapping partitions; the Manager's Mapping key is a routing/indexing field, **not an access-control credential**.
 
-The Manager has global capacity for **16** running long Shell jobs, with **4** per Mapping key; short Client-owned Shell jobs use the Client's original local task limits. Job IDs are six-character `&a1B2&` references: four randomly selected case-sensitive ASCII letters/digits between ampersands. The Server prefixes mapped IDs as `client.<mapping_id>.&a1B2&`; normal `/task/*` and MCP task APIs remain available. Duplicate starts with an already-owned ID return the existing job; do not replay a failed start with a different ID without checking `task_list`.
+The Manager has a global safety ceiling of **128** running long Shell jobs, with **8** per Mapping by default (configurable as `limits.max_jobs`, 1–128); short Client-owned Shell jobs use the Client's original local task limits. Job IDs are six-character `&a1B2&` references: four randomly selected case-sensitive ASCII letters/digits between ampersands. The Server prefixes mapped IDs as `client.<mapping_id>.&a1B2&`; normal `/task/*` and MCP task APIs remain available. Duplicate starts with an already-owned ID return the existing job; do not replay a failed start with a different ID without checking `task_list`.
 
 Output is retained on disk in bounded 64 MiB spools per job. Advancing the offset confirms receipt, allowing the manager to discard the consumed prefix; output lost to quota is reported as truncated/a gap. The manager may remove old completed, read-through jobs after one hour or when more than four retained records exist. Manager shutdown is **graceful by default**: `python -m openkapsel.job_manager --stop` exits only when no active jobs remain. Otherwise it keeps running and returns JSON `{ "stopping": false, "jobs": [...] }` listing the active jobs and their Mapping IDs, with exit status 2. `--stop --force` kills **all** running Manager jobs across all Mappings before shutdown; their final exit state is saved. After exit the next long-job Client request may start a new singleton. On startup, the Manager discards the obsolete `auth.key` file and SQLite
 `owners` table from earlier versions, while maintaining an independent
@@ -495,7 +495,21 @@ sandboxes; it never falls back silently.
 Native Job Manager sandboxing covers Linux Bubblewrap and macOS Seatbelt.
 With `job_sandbox` configured, Windows uses guarded literal commands or explicit approval.
 
-Local resource limits can be set in `limits`: `memory_mb`, `processes`, and `cpus`. They are **not** forwarded to the Job Manager: native Bubblewrap jobs use fixed Manager limits (64 processes, 256 MiB), and Seatbelt has no per-job resource quota. `max_tasks` (1–16) limits Client-owned tasks. `max_seconds` (1–86400, default 600) continues to limit Client-owned asynchronous RPC tasks; it does not restrict Shell. The Job Manager alone enforces its 16-global/4-per-Mapping running limit for Shell timeouts greater than 120 seconds. Short Shell jobs use the existing Client local limits; all Shell jobs default to 120 seconds when omitted, and explicitly requested finite positive timeouts have no upper bound (Manager-owned after 120 seconds). Native unsandboxed execution has the OS account's host permissions and is not a sandbox.
+Client JSON example (merge this fragment into the existing config, keeping URL, token and root):
+
+```json
+{
+  "allow_exec": true,
+  "writable": true,
+  "limits": {"max_tasks": 16, "max_jobs": 32}
+}
+```
+
+Restart the Client to load new limits. The shared Job Manager uses a global
+128-process ceiling separately for ordinary and detached jobs; each Mapping
+uses its own configured max_jobs limit in both pools.
+
+Local resource limits can be set in `limits`: `memory_mb`, `processes`, and `cpus`. They are **not** forwarded to the Job Manager: native Bubblewrap jobs use fixed Manager limits (64 processes, 256 MiB), and Seatbelt has no per-job resource quota. `max_tasks` (1–64, default 4) limits Client-owned tasks. `max_jobs` (1–128, default 8) limits concurrently running regular or detached Manager Shell jobs per Mapping; Manager also enforces a fixed global ceiling of 128 in each pool. `max_seconds` (1–86400, default 600) continues to limit Client-owned asynchronous RPC tasks; it does not restrict Shell. The Job Manager alone enforces its 128-global/8-default-per-Mapping running limit for Shell timeouts greater than 120 seconds. Short Shell jobs use the existing Client local limits; all Shell jobs default to 120 seconds when omitted, and explicitly requested finite positive timeouts have no upper bound (Manager-owned after 120 seconds). Native unsandboxed execution has the OS account's host permissions and is not a sandbox.
 
 `POST /recycle/purge` removes one selected recycle entry permanently. It requires the root selector, entry ID, normal mutation Context, and `confirm: true`.
 

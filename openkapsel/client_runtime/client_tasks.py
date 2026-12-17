@@ -110,7 +110,8 @@ class ClientTasks:
 
     def __init__(self, files, *, enabled=False, sandbox=True, backend="podman",
                  image="docker.io/library/python:3.14-slim-trixie", network=False,
-                 max_tasks=2, max_seconds=600, memory_mb=256, processes=64, cpus=1,
+                 max_tasks=4, max_seconds=600, memory_mb=256, processes=64, cpus=1,
+                 max_jobs=8,
                  managed_sandbox=False, approval_only=False, powershell_rules=(),
                  git_network_mode="full", git_allowed_domains=()):
         self.files = files
@@ -130,11 +131,12 @@ class ClientTasks:
         self.enabled, self.sandbox, self.backend = enabled, sandbox, backend
         self.image, self.network = image, network
         self.max_tasks, self.max_seconds = max_tasks, max_seconds
+        self.max_jobs = max_jobs
         self.memory_mb, self.processes, self.cpus = memory_mb, processes, cpus
-        for name, value in {"max_tasks": max_tasks, "max_seconds": max_seconds, "memory_mb": memory_mb, "processes": processes}.items():
+        for name, value in {"max_tasks": max_tasks, "max_seconds": max_seconds, "memory_mb": memory_mb, "processes": processes, "max_jobs": max_jobs}.items():
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if max_tasks > 16 or max_seconds > 86400 or isinstance(cpus, bool) or not isinstance(cpus, (float, int)) or not 0 < cpus <= 1024:
+        if max_tasks > 64 or max_jobs > 128 or max_seconds > 86400 or isinstance(cpus, bool) or not isinstance(cpus, (float, int)) or not 0 < cpus <= 1024:
             raise ValueError("invalid client execution limits")
         if enabled and not sandbox and not files.writable and not managed_sandbox:
             raise ValueError("native unsandboxed execution requires explicit writable=true")
@@ -157,6 +159,7 @@ class ClientTasks:
                 "safe_powershell": self.approval_only,
                 "backend": self.backend if self.sandbox else "native-unsandboxed",
                 "platform": sys.platform, "max_tasks": self.max_tasks,
+                "max_jobs": self.max_jobs,
                 "shell_command": True, "unsandboxed": True, "shell": "cmd.exe" if os.name == "nt" and not self.sandbox else "/bin/sh",
                 "reconnect_persistence": True, "result_storage": "client_memory",
                 "rpc_tasks": True,

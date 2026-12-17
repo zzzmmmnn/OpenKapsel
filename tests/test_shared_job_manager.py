@@ -996,10 +996,10 @@ time.sleep(30)
         result = self._wait(self.MAPPING_A, tid2)
         self.assertTrue(result["timed_out"])
 
-    def test_manager_caps_four_per_mapping_independent_of_clients(self):
+    def test_manager_caps_eight_per_mapping_independent_of_clients(self):
         running = []
         try:
-            for _ in range(4):
+            for _ in range(8):
                 tid = new_job_id()
                 self._start(self.MAPPING_A, tid,
                             "import time; time.sleep(30)")
@@ -1017,30 +1017,96 @@ time.sleep(30)
                 request(self.home, self.MAPPING_A,
                         "task_kill", {"task_id": tid})
 
-    def test_global_limit_sixteen_across_four_mapping_keys(self):
-        jobs = []
+    def test_global_limit_128_without_launching_128_processes(self):
+        from openkapsel.job_manager import Manager, MAX_RUNNING
+        self.assertEqual(128, MAX_RUNNING)
+        manager = Manager(self.home)
         try:
-            for n in range(4):
-                mapping = str(n) * 24
-                for _ in range(4):
-                    tid = new_job_id()
-                    self._start(mapping, tid,
-                                "import time; time.sleep(30)")
-                    jobs.append((mapping, tid))
-            with self.assertRaises(OSError):
-                self._start("9" * 24,
-                            new_job_id(), "print('overflow')")
-            self.assertEqual(16, sum(
-                row["running"] for mid, _ in jobs[::4]
-                for row in request(self.home, mid, "task_list")
-            ))
+            with manager.db:
+                for n in range(MAX_RUNNING):
+                    manager.db.execute(
+                        "INSERT INTO jobs (id, mapping_id, kind, started_at, interactive, "
+                        "detached) VALUES (?, ?, 'shell', ?, 0, 0)",
+                        (f"{'A' * 24}.&{n:04d}&", 'A' * 24, float(n)),
+                    )
+            with self.assertRaisesRegex(BlockingIOError, 'global limit of 128'):
+                manager._start('B' * 24, {
+                    'task_id': '&L128&', 'argv': [sys.executable, '-c', 'pass'],
+                    'cwd': str(self.root), 'interactive': False, 'max_jobs': 128,
+                })
         finally:
-            for mid, tid in jobs:
-                try:
-                    request(self.home, mid, "task_kill",
-                            {"task_id": tid})
-                except (OSError, ConnectionError):
-                    pass
+            # The test inserts synthetic running rows; remove them before the
+            # normal Manager fixture cleanup runs.
+            with manager.db:
+                manager.db.execute("DELETE FROM jobs")
+            manager.db.close()
+
+    def test_manager_max_jobs_configured_per_mapping(self):
+        running = []
+        try:
+            for _ in range(3):
+                tid = new_job_id()
+                request(self.home, self.MAPPING_A, 'task_start', {
+                    'task_id': tid, 'argv': [sys.executable, '-c', 'import time;time.sleep(30)'],
+                    'cwd': str(self.root), 'interactive': False,
+                    'timeout_seconds': 40, 'max_jobs': 3,
+                })
+                running.append(tid)
+            with self.assertRaisesRegex(OSError, 'limit of 3 jobs'):
+                request(self.home, self.MAPPING_A, 'task_start', {
+                    'task_id': new_job_id(), 'argv': [sys.executable, '-c', 'pass'],
+                    'cwd': str(self.root), 'interactive': False,
+                    'timeout_seconds': 40, 'max_jobs': 3,
+                })
+            with self.assertRaises(OSError):
+                request(self.home, self.MAPPING_A, 'task_start', {
+                    'task_id': new_job_id(), 'argv': [sys.executable, '-c', 'pass'],
+                    'cwd': str(self.root), 'max_jobs': 129,
+                })
+        finally:
+            for tid in running:
+                request(self.home, self.MAPPING_A, 'task_kill', {'task_id': tid})
+
+    def test_detached_quota_uses_configured_max_jobs(self):
+        from openkapsel.job_manager import Manager
+        manager = Manager(self.home)
+        class Running:
+            def poll(self):
+                return None
+        try:
+            for n in range(8):
+                key = self.MAPPING_A + ".&" + f"{n:04d}" + "&"
+                manager.processes[key] = Running()
+                manager.detached.add(key)
+            with self.assertRaisesRegex(BlockingIOError, 'detached process limit'):
+                manager._start(self.MAPPING_A, {
+                    "task_id": "&D9th&", "argv": [sys.executable, "-c", "pass"],
+                    "cwd": str(self.root), "detached": True, "max_jobs": 8,
+                })
+        finally:
+            manager.db.close()
+
+    def test_client_max_jobs_is_forwarded_to_manager(self):
+        from openkapsel.client_runtime.client_files import ClientFiles
+        from openkapsel.client_runtime.client_tasks import ClientTasks
+        from openkapsel.client_runtime.shared_job_tasks import SharedClientTasks
+        files = ClientFiles(self.root, writable=True)
+        legacy = ClientTasks(files, enabled=True, sandbox=False, max_jobs=128)
+        adapter = SharedClientTasks(
+            legacy, url="ws://localhost/mapping-connect/" + self.MAPPING_A,
+            home=self.home,
+        )
+        try:
+            prepared = adapter._prepare({
+                "task_id": "&L0ng&", "command": "echo hello",
+                "cwd": ".", "timeout_seconds": 121, "max_jobs": 1,
+            })
+            self.assertEqual(128, prepared["max_jobs"])
+            self.assertEqual(128, adapter.capabilities()["manager_max_per_mapping"])
+            self.assertEqual(128, adapter.capabilities()["manager_max_tasks"])
+        finally:
+            legacy.close()
+            files.close()
 
     def test_concurrent_client_startup_resolves_one_singleton(self):
         from concurrent.futures import ThreadPoolExecutor
